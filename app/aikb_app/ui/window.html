@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIKB</title>
+<link rel="stylesheet" href="look.css">
+<link rel="stylesheet" href="window.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<nav id="menu" aria-label="AIKB"></nav>
+<div id="app">
+  <main id="main" tabindex="-1"></main>
+</div>
+<div id="toast" hidden></div>
+<div id="sr-announce" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
+<dialog id="record-dialog" aria-labelledby="record-dialog-title" aria-describedby="record-dialog-text">
+  <h2 id="record-dialog-title"></h2>
+  <p id="record-dialog-text"></p>
+  <form method="dialog" class="btn-row">
+    <button class="btn" value="cancel" autofocus>Cancel</button>
+    <button class="btn go" value="confirm" id="record-dialog-confirm">Continue</button>
+  </form>
+</dialog>
+
+<script src="record_owner.js"></script>
+<script src="backup_window.js"></script>
+<script src="window.js"></script>
+</body>
+</html>

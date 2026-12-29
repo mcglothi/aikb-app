@@ -1,0 +1,22 @@
+{
+  "workspace": {"id":"demo-42","name":"Morgan’s AIKB","last_saved":"2026-12-18","file":"personal/profile.md","contents":"# Morgan\n\nI prefer concise answers.\n","memory_count":1,"history":"_history/imports/decisions/review-32.md","history_contents":"# Review 32\n\nRejected revision demo-r7.\n","custom_setting":"keep-me","hook":"user-managed","folder":"Morgan Lee/Notes – café"},
+  "provider":{"host":"https://forgejo.example.invalid","repo":"morgan/knowledge","visibility":"private"},
+  "versions":{"legacy":"1.0-demo","target":"2.0-demo","legacy_format":1,"target_format":2},
+  "cases":[
+    ["fresh","empty","Local setup twice yields a single workspace"],
+    ["attach","private","Same workspace and history, distinct machine settings"],
+    ["folder","existing","Open in place without moving or overwriting"],
+    ["backup","archive","Restore into empty sandbox folder and verify contents"],
+    ["unsafe","public","No upload or attach success"],
+    ["unknown","unknown","No automatic upload"],
+    ["offline","unreachable","Retry without loss of choices"],
+    ["upgrade","legacy","Preserve profile, decisions, custom setting and hook"],
+    ["interrupted","failure after first managed write","Recover after restart, compare restored bytes"],
+    ["dirty","edited managed file","Preserve local edits and show conflict"],
+    ["no-space","backup cannot complete","No migration writes"],
+    ["current","already updated","Open normally, no duplicate hooks"],
+    ["future","format 3","Read-only with explanation"],
+    ["multiple","two installations","Require explicit selection"],
+    ["legacy-attach","private legacy","Preview migration before sync"]
+  ]
+}

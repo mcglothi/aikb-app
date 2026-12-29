@@ -1,0 +1,20 @@
+/* The first screen: one column, one choice. Colours and sizes come from look.css. */
+.welcome .choice { border: 1px solid var(--line, var(--border)); border-radius: 8px; padding: 14px 16px; margin-bottom: 10px; }
+.welcome .choice h2 { margin: 0 0 4px; font-size: var(--text-md); }
+.welcome .choice p { margin: 0 0 10px; color: var(--soft); overflow-wrap: anywhere; }
+.welcome .choice > details > summary { cursor: pointer; }
+.welcome .choice > details > summary h2 { display: inline; }
+.welcome .choice > details[open] > summary { margin-bottom: 10px; }
+.welcome .choice label { display: block; margin: 8px 0 4px; }
+.welcome .choice label.pick { display: flex; gap: 8px; align-items: baseline; margin: 6px 0; }
+.welcome .choice input[type=text] { width: 100%; box-sizing: border-box; }
+.welcome fieldset { border: 0; padding: 0; margin: 10px 0 0; }
+.welcome .note { min-height: 0; margin: 10px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.welcome .note:empty { margin: 0; }
+.welcome .bad { color: var(--warn-text, var(--warn, inherit)); }
+.welcome #msg { min-height: 1.5em; }
+#upgrade.welcome .choice > details { margin: 0; padding: 0; border: 0; color: inherit; }  /* upgrade.css spaces its own */
+.welcome .btn-row { margin-top: 8px; align-items: center; }
+.welcome .extra { margin: 0 0 14px; }
+.welcome .extra label { display: flex; gap: 8px; align-items: baseline; }
+.welcome .extra p { margin: 4px 0 0 31px; color: var(--soft); font-size: var(--text-sm); }

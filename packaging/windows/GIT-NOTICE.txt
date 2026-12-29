@@ -1,0 +1,11 @@
+This folder holds MinGit 2.56.1.2, part of Git for Windows, as its makers publish it, except for one
+line in etc\gitconfig: http.sslBackend = schannel, so that Git trusts the certificates that Windows trusts. AIKB starts it as a separate program
+and only when no other Git is installed. It is not part of AIKB and keeps its own licenses.
+
+Git is free software under the GNU General Public License, version 2 (LICENSE.txt). Other parts have licenses in
+ucrt64\share\licenses, usr\share\licenses and ucrt64\doc.
+
+Published package:  https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2
+Source of Git:      https://github.com/git-for-windows/git/tree/v2.56.1.windows.2
+Source of the rest: https://github.com/git-for-windows/MINGW-packages and https://github.com/git-for-windows/MSYS2-packages
+Sign-in tool:       https://github.com/git-ecosystem/git-credential-manager

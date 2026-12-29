@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AIKB 2.0 · Accessible Light &amp; Dark Theme Reference</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#05080e;--surface:#0b121c;--surface-active:#10233a;
+  --fg:#f3f7ff;--fg-muted:#afbed0;--accent:#a1d6ff;--accent-hover:#c2e4ff;--accent-fg:#05080e;
+  --border:#55687f;--border-subtle:#4d6076;--divider:#27313e;
+  --warn-bg:#19130a;--warn-fg:#ffdca8;--warn-border:#8c6b36;
+  --err-bg:#1b0c0e;--err-fg:#ffb4b4;--err-border:#9a4444;
+  --ok-bg:#0b1a13;--ok-fg:#b7f0cf;--ok-border:#367a56;
+  --mark-stroke:#b8d4ec;--constellation-stroke:#92c9ff;--constellation-glow:#112743;
+  --focus-width:2px;
+}
+@media (prefers-color-scheme: light){
+  :root[data-theme="system"]{
+    color-scheme:light;
+    --bg:#f6f9fc;--surface:#ffffff;--surface-active:#e3f0fd;
+    --fg:#0b1420;--fg-muted:#3a4c60;--accent:#0a539c;--accent-hover:#08417a;--accent-fg:#ffffff;
+    --border:#5a6d82;--border-subtle:#607388;--divider:#c9d5e2;
+    --warn-bg:#fff7e6;--warn-fg:#663c00;--warn-border:#946200;
+    --err-bg:#fff0f0;--err-fg:#8a151b;--err-border:#b5262e;
+    --ok-bg:#edf9f2;--ok-fg:#115434;--ok-border:#1e754a;
+    --mark-stroke:#0a539c;--constellation-stroke:#0a539c;--constellation-glow:#dbeaf9;
+  }
+}
+:root[data-theme="light"]{
+  color-scheme:light;
+  --bg:#f6f9fc;--surface:#ffffff;--surface-active:#e3f0fd;
+  --fg:#0b1420;--fg-muted:#3a4c60;--accent:#0a539c;--accent-hover:#08417a;--accent-fg:#ffffff;
+  --border:#5a6d82;--border-subtle:#607388;--divider:#c9d5e2;
+  --warn-bg:#fff7e6;--warn-fg:#663c00;--warn-border:#946200;
+  --err-bg:#fff0f0;--err-fg:#8a151b;--err-border:#b5262e;
+  --ok-bg:#edf9f2;--ok-fg:#115434;--ok-border:#1e754a;
+  --mark-stroke:#0a539c;--constellation-stroke:#0a539c;--constellation-glow:#dbeaf9;
+}
+@media (prefers-contrast: more){
+  :root,:root[data-theme="dark"]{
+    --bg:#000000;--surface:#080d14;--surface-active:#102a47;
+    --fg:#ffffff;--fg-muted:#d6e2f0;--accent:#b8e1ff;--accent-hover:#dff1ff;--accent-fg:#000000;
+    --border:#9fb8d4;--border-subtle:#8aa7c7;--divider:#6c849f;--focus-width:3px;
+  }
+  :root[data-theme="light"]{
+    --bg:#ffffff;--surface:#ffffff;--surface-active:#dcebfb;
+    --fg:#000000;--fg-muted:#1f2c3a;--accent:#003f82;--accent-hover:#002c5c;--accent-fg:#ffffff;
+    --border:#1f2c3a;--border-subtle:#2a394a;--divider:#5a6d82;--focus-width:3px;
+  }
+}
+*{box-sizing:border-box}
+html{font-size:100%}
+body{background:var(--bg);color:var(--fg);font:1rem/1.5 Arial,sans-serif;margin:auto;max-width:72rem;padding:0 5% 2.5rem}
+header,footer{display:flex;align-items:center;justify-content:space-between;padding:1.25rem 0;gap:1rem;border-bottom:1px solid var(--divider);flex-wrap:wrap}
+header svg{width:6.8rem}
+small,p,li{color:var(--fg-muted)}
+main{display:grid;grid-template-columns:32% 1fr;gap:6%;padding:2.5rem 0}
+aside{background:radial-gradient(ellipse,var(--constellation-glow),transparent 70%);align-self:center}
+aside svg{width:100%}
+h1{font:500 clamp(1.6rem,3.2vw,2.5rem)/1.14 Arial,sans-serif;letter-spacing:-.03em;margin:.75rem 0}
+.kicker{color:var(--accent);font-size:.75rem;letter-spacing:.14em;display:block;font-weight:bold}
+button,select,input[type=text]{font:inherit;color:var(--fg);border:1px solid var(--border);background:var(--surface);padding:.75rem 1rem;border-radius:.75rem;transition:background-color .15s ease,border-color .15s ease}
+select{appearance:none;-webkit-appearance:none;padding-right:2.2rem;background-image:linear-gradient(45deg,transparent 50%,var(--accent) 50%),linear-gradient(135deg,var(--accent) 50%,transparent 50%);background-position:calc(100% - 1rem) 50%,calc(100% - .65rem) 50%;background-size:6px 6px,6px 6px;background-repeat:no-repeat}
+select option{background:var(--surface);color:var(--fg)}
+button,select{cursor:pointer}
+button:hover,button[aria-pressed=true]{border-color:var(--accent);background:var(--surface-active)}
+button:focus-visible,select:focus-visible,input:focus-visible,.card[tabindex="-1"]:focus-visible{outline:var(--focus-width) solid var(--accent);outline-offset:2px}
+button[aria-pressed=true]:after{content:'';float:right;width:6px;height:11px;border-right:2px solid var(--accent);border-bottom:2px solid var(--accent);transform:rotate(45deg);margin:3px 2px 0 12px}
+.primary{background:var(--accent);color:var(--accent-fg);font-weight:bold;border-color:var(--accent)}
+.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
+.link-btn{background:transparent;border-color:var(--border-subtle);color:var(--accent);padding:.5rem .75rem;font-size:.9rem}
+article{display:grid;gap:.6rem;margin:1.2rem 0}
+article button{text-align:left;width:100%}
+.choice-sub{display:block;font-size:.85rem;color:var(--fg-muted);margin-top:.2rem}
+.card{border:1px solid var(--border);background:var(--surface);border-radius:.75rem;padding:.9rem 1rem;margin:.8rem 0}
+.warn{border-color:var(--warn-border);background:var(--warn-bg);color:var(--warn-fg)}
+.warn p{color:var(--warn-fg)}
+.err{border-color:var(--err-border);background:var(--err-bg);color:var(--err-fg)}
+.err p{color:var(--err-fg)}
+.ok{border-color:var(--ok-border);background:var(--ok-bg);color:var(--ok-fg)}
+.ok p{color:var(--ok-fg)}
+.controls{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}
+footer{border:0;border-top:1px solid var(--divider);margin-top:1rem}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{transition:none !important;animation:none !important;scroll-behavior:auto !important}
+}
+@media (max-width:730px){aside{display:none}main{display:block;padding:1.5rem 0}}
+</style>
+</head>
+<body>
+<header>
+  <span role="img" aria-label="AIKB">
+    <svg viewBox="-50 -15 100 30" aria-hidden="true">
+      <g fill="none" stroke="var(--mark-stroke)" stroke-width="2.65" stroke-linejoin="round" stroke-linecap="round">
+        <path d="M-46 10 -35 -11 -24 10 M-39 4 H-28 M-14 -10 V10 M-2 -10 V10 M14 -10 2 0 15 10 M26 10 V-10 H37 C46 -10 46 0 37 0 H31 M37 0 C48 0 48 10 37 10 H26"/>
+      </g>
+    </svg>
+  </span>
+  <div class="controls">
+    <label for="theme-select"><small>Theme</small></label>
+    <select id="theme-select" aria-label="Color theme" onchange="setTheme(this.value)">
+      <option value="system">System</option>
+      <option value="dark" selected>Dark</option>
+      <option value="light">Light</option>
+    </select>
+  </div>
+</header>
+
+<main>
+  <aside aria-hidden="true">
+    <svg viewBox="0 0 300 375">
+      <g fill="none" stroke="var(--constellation-stroke)" stroke-opacity=".42" transform="rotate(-32 150 187)">
+        <ellipse cx="150" cy="187" rx="140" ry="67"/>
+        <ellipse cx="150" cy="187" rx="100" ry="145"/>
+        <circle cx="150" cy="187" r="83"/>
+        <path d="M10 187L150 187 250 187 150 42 67 187 150 270 150 187" />
+        <g fill="var(--accent)" stroke-width="8">
+          <circle cx="10" cy="187" r="3"/><circle cx="150" cy="42" r="5"/><circle cx="250" cy="187" r="4"/>
+          <circle cx="150" cy="270" r="4"/><circle cx="67" cy="187" r="3"/><circle cx="150" cy="187" r="9"/>
+        </g>
+      </g>
+    </svg>
+  </aside>
+  <section id="content" aria-live="polite">
+    <span class="kicker">AIKB 2.0 · ACCESSIBLE SETUP</span>
+    <h1 tabindex="-1">Welcome to AIKB</h1>
+    <p>Choose how you want to begin on this computer. Light, dark, high-contrast, reduced-motion, and keyboard navigation all follow WCAG 2.1 AA standards.</p>
+    <article role="group" aria-label="Setup starting options">
+      <button type="button" id="opt-new" aria-pressed="true" onclick="pickOption('opt-new')">
+        <strong>I’m new to AIKB</strong>
+        <span class="choice-sub">Start a local knowledge base with explicit assistant permissions.</span>
+      </button>
+      <button type="button" id="opt-existing" aria-pressed="false" onclick="pickOption('opt-existing')">
+        <strong>I already use AIKB</strong>
+        <span class="choice-sub">Adopt an existing folder or restore a portable backup safely.</span>
+      </button>
+    </article>
+    <div class="card ok" role="status"><p><strong>Local-first privacy active:</strong> Personal memories stay on disk and are excluded from support bundles.</p></div>
+    <div class="card warn" role="status"><p><strong>Sync &amp; backup are separate:</strong> Keep a standalone recovery copy before major upgrades.</p></div>
+    <footer>
+      <button type="button" class="link-btn">Export redacted support bundle</button>
+      <button type="button" class="primary">Continue →</button>
+    </footer>
+  </section>
+</main>
+
+<script>
+const params = new URLSearchParams(window.location.search);
+function setTheme(mode) {
+  const valid = ['system', 'dark', 'light'].includes(mode) ? mode : 'dark';
+  document.documentElement.setAttribute('data-theme', valid);
+  const sel = document.getElementById('theme-select');
+  if (sel) sel.value = valid;
+}
+function pickOption(id) {
+  for (const oid of ['opt-new', 'opt-existing']) {
+    const b = document.getElementById(oid);
+    if (b) b.setAttribute('aria-pressed', String(oid === id));
+  }
+  const active = document.getElementById(id);
+  if (active) active.focus();
+}
+if (params.get('theme')) setTheme(params.get('theme'));
+window.__aikbM4Theme = { setTheme, pickOption, getTheme: () => document.documentElement.getAttribute('data-theme') };
+window.__aikbM4Ready = true;
+</script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="AIKB Constellation">
+  <defs>
+    <linearGradient id="ground" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#111b2a" stop-opacity="1"/><stop offset="0.55" stop-color="#0b111b" stop-opacity="1"/><stop offset="1" stop-color="#05080e" stop-opacity="1"/></linearGradient>
+    <radialGradient id="centre"><stop offset="0" stop-color="#1a2538" stop-opacity="1"/><stop offset="0.36" stop-color="#1a2538" stop-opacity="0.56"/><stop offset="1" stop-color="#1a2538" stop-opacity="0"/></radialGradient>
+    <linearGradient id="edge" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#6e86ac" stop-opacity="0.75"/><stop offset="0.53" stop-color="#354665" stop-opacity="0.76"/><stop offset="1" stop-color="#233048" stop-opacity="0.8"/></linearGradient>
+    <linearGradient id="starlight" x1="0" y1="0" x2="1" y2=".35"><stop offset="0" stop-color="#8dafc9" stop-opacity="1"/><stop offset="0.48" stop-color="#d1dff0" stop-opacity="1"/><stop offset="1" stop-color="#969abe" stop-opacity="1"/></linearGradient>
+  </defs>
+  <path d="M228 0 H796 Q1024 0 1024 228 V796 Q1024 1024 796 1024 H228 Q0 1024 0 796 V228 Q0 0 228 0Z" fill="url(#ground)"/>
+  <path d="M228 0 H796 Q1024 0 1024 228 V796 Q1024 1024 796 1024 H228 Q0 1024 0 796 V228 Q0 0 228 0Z" fill="url(#centre)"/>
+  <path d="M239.0 11.0 H785.0 Q1013.0 11.0 1013.0 239.0 V785.0 Q1013.0 1013.0 785.0 1013.0 H239.0 Q11.0 1013.0 11.0 785.0 V239.0 Q11.0 11.0 239.0 11.0Z" fill="none" stroke="url(#edge)" stroke-width="22"/>
+  <path d="M906.13 456.61 A398 244 -8 0 1 117.87 567.39 A398 244 -8 0 1 906.13 456.61Z" fill="none" stroke="url(#starlight)" stroke-width="73"/>
+  <path d="M357.00 340.00 A88 88 0 0 1 181.00 340.00 A88 88 0 0 1 357.00 340.00Z" fill="#a1d6ff" opacity="1"/>
+</svg>

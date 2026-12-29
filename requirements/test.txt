@@ -1,0 +1,2 @@
+-r ../packaging/requirements-semantic.txt
+pytest==9.2.0

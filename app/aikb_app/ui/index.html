@@ -1,0 +1,959 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIKB</title>
+<style>
+    [hidden] { display: none !important; }
+  :root {
+    color-scheme: dark;
+    --bg: #05080e;
+    --surface: #0b121c;
+    --surface-active: #10233a;
+    --fg: #f3f7ff;
+    --fg-muted: #afbed0;
+    --accent: #a1d6ff;
+    --accent-hover: #c2e4ff;
+    --accent-fg: #05080e;
+    --border: #55687f;
+    --border-subtle: #4d6076;
+    --divider: #27313e;
+    --warn-bg: #19130a;
+    --warn-fg: #ffdca8;
+    --warn-border: #8c6b36;
+    --err-bg: #1b0c0e;
+    --err-fg: #ffb4b4;
+    --err-border: #9a4444;
+    --ok-bg: #0b1a13;
+    --ok-fg: #b7f0cf;
+    --ok-border: #367a56;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .skip-link {
+    position: absolute; left: -999px; top: 8px;
+    background: var(--accent); color: var(--accent-fg);
+    padding: 8px 12px; border-radius: 6px; font-weight: 600; z-index: 999;
+  }
+  .skip-link:focus { left: 12px; }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 20px; border-bottom: 1px solid var(--divider); background: var(--surface);
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.01em; }
+  .badge {
+    display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border); color: var(--fg-muted); background: var(--bg);
+  }
+  .badge.ok { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-border); }
+  .badge.warn { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-border); }
+  .badge.err { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-border); }
+  .controls-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  nav[role="tablist"] {
+    display: flex; gap: 6px; padding: 10px 20px; border-bottom: 1px solid var(--divider);
+    background: var(--surface); flex-wrap: wrap;
+  }
+  button.tab {
+    background: transparent; color: var(--fg-muted); border: 1px solid var(--border-subtle);
+    padding: 8px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+  }
+  button.tab[aria-selected="true"] {
+    background: var(--surface-active); color: var(--fg); border-color: var(--accent);
+  }
+  main { max-width: 1120px; margin: 0 auto; padding: 20px; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border-subtle);
+    border-radius: var(--radius); padding: 16px; margin-bottom: 16px;
+  }
+  .card h2 { margin: 0 0 8px 0; font-size: 16px; }
+  .card h3 { margin: 0 0 6px 0; font-size: 14px; }
+  .muted { color: var(--fg-muted); font-size: 13px; }
+  .banner {
+    padding: 12px 14px; border-radius: 8px; border: 1px solid var(--border);
+    margin-bottom: 14px; font-size: 13px;
+  }
+  .banner.ok { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-border); }
+  .banner.warn { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-border); }
+  .banner.err { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-border); }
+  label { display: block; font-weight: 600; font-size: 13px; margin: 8px 0 4px 0; }
+  input[type="text"], input[type="search"], textarea, select {
+    width: 100%; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+    font-family: inherit; font-size: 13px;
+  }
+  select {
+    appearance: none;
+    -webkit-appearance: none;
+    padding-right: 30px;
+    background-color: var(--bg);
+    color: var(--fg);
+    background-image:
+      linear-gradient(45deg, transparent 50%, var(--fg) 50%),
+      linear-gradient(135deg, var(--fg) 50%, transparent 50%);
+    background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+  }
+  select option { background: var(--bg); color: var(--fg); }
+  textarea { min-height: 82px; resize: vertical; }
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  button.btn {
+    padding: 8px 14px; border-radius: 8px; font-weight: 600; font-size: 13px;
+    border: 1px solid var(--border); background: var(--surface-active); color: var(--fg); cursor: pointer;
+  }
+  button.btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  button.btn.primary:hover { background: var(--accent-hover); }
+  button.btn.danger { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-border); }
+  button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .check-inline { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; font-weight: 500; cursor: pointer; }
+  input[type="checkbox"] {
+    appearance: none; -webkit-appearance: none; width: 16px; height: 16px;
+    border: 1.5px solid var(--border); border-radius: 4px; background: var(--bg);
+    position: relative; cursor: pointer; flex-shrink: 0;
+  }
+  input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+  input[type="checkbox"]:checked::after {
+    content: ""; position: absolute; left: 4px; top: 1px; width: 5px; height: 9px;
+    border: solid var(--accent-fg); border-width: 0 2px 2px 0; transform: rotate(45deg);
+  }
+  .item-row {
+    border: 1px solid var(--divider); border-radius: 8px; padding: 12px;
+    margin-bottom: 10px; background: var(--bg);
+  }
+  pre {
+    background: var(--bg); border: 1px solid var(--divider); border-radius: 8px;
+    padding: 12px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word;
+  }
+  .sr-live { min-height: 22px; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
+<header>
+  <div class="brand">
+    <h1>AIKB</h1>
+    <span id="badge-variant" class="badge" hidden>Variant B</span>
+    <span id="badge-ws" class="badge">Loading…</span>
+  </div>
+  <div class="controls-bar">
+    <label for="theme-select" style="margin:0;">Theme</label>
+    <select id="theme-select" aria-label="Color theme" style="width:auto;">
+      <option value="dark">Dark (Midnight)</option>
+      <option value="light">Light</option>
+      <option value="high-contrast-dark">High-Contrast Dark</option>
+      <option value="high-contrast-light">High-Contrast Light</option>
+    </select>
+    <button id="btn-refresh" class="btn" type="button">Refresh</button>
+  </div>
+</header>
+
+<nav role="tablist" aria-label="AIKB 2.0 sections">
+  <button class="tab" role="tab" id="tab-start" aria-selected="true" aria-controls="panel-start">1. Start</button>
+  <button class="tab" role="tab" id="tab-memories" aria-selected="false" aria-controls="panel-memories">2. Memories &amp; Review</button>
+  <button class="tab" role="tab" id="tab-assistants" aria-selected="false" aria-controls="panel-assistants">3. Assistants &amp; MCP</button>
+  <button class="tab" role="tab" id="tab-sync" aria-selected="false" aria-controls="panel-sync">4. Sync, Backup &amp; 1.x</button>
+  <button class="tab" role="tab" id="tab-support" aria-selected="false" aria-controls="panel-support">5. Diagnostics &amp; Support</button>
+</nav>
+
+<main id="main-content" tabindex="-1">
+  <div id="live-status" class="sr-live" role="status" aria-live="polite"></div>
+  <div id="cloud-banner" class="banner warn" style="display:none;"></div>
+
+  <!-- TAB 1: START & ONBOARDING -->
+  <section id="panel-start" class="panel active" role="tabpanel" aria-labelledby="tab-start">
+    <div class="card">
+      <h2>Choose your starting point</h2>
+      <p class="muted">AIKB keeps your memories in plain Markdown files you own. Nothing is uploaded or shared with an assistant until you approve it.</p>
+      <div class="btn-row">
+        <button class="btn primary" id="start-new" type="button">I’m new to AIKB</button>
+        <button class="btn" id="start-1x" type="button">I already use AIKB (adopt 1.x folder)</button>
+        <button class="btn" id="start-returning" type="button">Returning owner (restore backup or remote)</button>
+      </div>
+    </div>
+
+    <div id="variant-a-git-card" class="card" style="display:none;">
+      <h2>How familiar are you with Git?</h2>
+      <p class="muted">Used only to tailor wording and optional sync guidance later. Saved locally on this device.</p>
+      <div class="btn-row">
+        <button class="btn git-lvl-btn" data-level="1" type="button">1 · New to Git (handle details for me)</button>
+        <button class="btn git-lvl-btn" data-level="2" type="button">2 · Basic (I know commits/sync)</button>
+        <button class="btn git-lvl-btn" data-level="3" type="button">3 · Comfortable (branches &amp; remotes)</button>
+        <button class="btn git-lvl-btn" data-level="4" type="button">4 · Expert (direct SSH/URL entry)</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Workspace Snapshot</h2>
+      <div id="start-summary" class="muted">Loading workspace…</div>
+    </div>
+  </section>
+
+  <!-- TAB 2: MEMORIES & REVIEW -->
+  <section id="panel-memories" class="panel" role="tabpanel" aria-labelledby="tab-memories">
+    <div id="record-inputs" class="card" hidden>
+      <h2>Add memories</h2>
+      <label for="record-scope">Scope</label>
+      <select id="record-scope"></select>
+      <div id="record-project-fields" hidden>
+        <label for="record-project">New work project name</label>
+        <input id="record-project" placeholder="Apollo">
+      </div>
+      <label for="record-text">Memory</label>
+      <input id="record-text" type="text">
+      <div class="btn-row"><button class="btn" id="record-add" type="button">Add memory</button></div>
+      <label for="record-paste">Paste memories (one per line)</label>
+      <textarea id="record-paste"></textarea>
+      <div class="btn-row"><button class="btn" id="record-add-paste" type="button">Add pasted memories</button></div>
+      <div id="record-changes"></div>
+    </div>
+    <div class="grid" id="legacy-memory-inputs">
+      <div class="card">
+        <h2>Try or Add a Memory</h2>
+        <p class="muted">Proposals are screened locally for secrets/injections and staged outside your workspace until you approve them.</p>
+        <div class="btn-row">
+          <button class="btn primary" id="btn-sample" type="button">Try Sample (“Use metric measurements in recipes.”)</button>
+        </div>
+        <label for="typed-value">Typed preference</label>
+        <input id="typed-value" type="text" placeholder="e.g. Prefer concise bullet summaries in weekly updates.">
+        <div class="grid" style="grid-template-columns:1fr 1fr; gap:8px;">
+          <div>
+            <label for="typed-domain">Domain</label>
+            <select id="typed-domain">
+              <option value="personal">personal</option>
+              <option value="work">work</option>
+            </select>
+          </div>
+          <div>
+            <label for="typed-predicate">Topic / Predicate</label>
+            <input id="typed-predicate" type="text" value="general.preference">
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn" id="btn-typed" type="button">Screen &amp; Preview Typed</button>
+        </div>
+        <label for="paste-text">Paste assistant export or bullets</label>
+        <textarea id="paste-text" placeholder="- Use metric units in recipes&#10;- Prefer pytest for Python tests"></textarea>
+        <div class="btn-row">
+          <button class="btn" id="btn-paste" type="button">Screen &amp; Preview Paste</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Staged Review (Private — Not Yet Saved)</h2>
+        <div id="staged-container" class="muted">No pending preview. Generate a sample, typed, or pasted preview first.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 id="memory-heading">Approved Memories &amp; Receipts</h2>
+      <div id="record-filters" hidden>
+        <label for="record-search">Search memories</label>
+        <input type="search" id="record-search">
+        <label for="record-filter-scope">Scope</label>
+        <select id="record-filter-scope"></select>
+        <label class="check-inline"><input type="checkbox" id="record-deleted">Show deleted</label>
+      </div>
+      <div id="memories-list" class="muted">No approved memories yet.</div>
+      <div id="file-viewer-box" style="display:none; margin-top:12px;">
+        <h3 id="file-viewer-title">Canonical Markdown File</h3>
+        <pre id="file-viewer-content"></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: ASSISTANTS & MCP -->
+  <section id="panel-assistants" class="panel" role="tabpanel" aria-labelledby="tab-assistants">
+    <div class="card">
+      <h2>Connected Assistants (Default Deny All)</h2>
+      <p class="muted">Every assistant starts with zero access. Revoking access stops future AIKB-mediated retrieval immediately while keeping your Markdown files intact.</p>
+      <div class="btn-row" style="margin-bottom:12px;">
+        <button class="btn" id="btn-toggle-pause" type="button">Toggle Capture Pause</button>
+      </div>
+      <div id="assistants-list"></div>
+    </div>
+
+    <div class="card">
+      <h2>Connect an assistant, and check what it can see</h2>
+      <div class="card">
+        <h3>Search by meaning</h3>
+        <p class="muted">An optional one-time model download from Hugging Face enables local semantic search, including offline. Your memories and queries stay on this computer.</p>
+        <button class="btn" id="btn-model-download" type="button" disabled>Download search model</button>
+        <p id="model-download-status" role="status" aria-live="polite">Checking local model…</p>
+      </div>
+      <div class="grid" style="grid-template-columns:1fr 2fr; gap:10px;">
+        <div>
+          <label for="test-assistant">Assistant</label>
+          <select id="test-assistant">
+            <option value="claude-code">claude-code</option>
+            <option value="codex">codex</option>
+            <option value="gemini-cli">gemini-cli</option>
+          </select>
+        </div>
+        <div>
+          <label for="test-query">Search Query</label>
+          <input id="test-query" type="text" value="metric" placeholder="e.g. metric">
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="btn primary" id="btn-mcp-search" type="button">Search as this assistant</button>
+        <button class="btn" id="btn-mcp-status" type="button">Show this assistant's access</button>
+      </div>
+      <pre id="mcp-test-output" style="margin-top:10px;">Run a test call to verify exact authorized retrieval or denial.</pre>
+      <p class="muted" style="margin-top:8px;">Setup for each assistant (works while this window is closed):</p>
+      <pre id="mcp-cmd-template"></pre>
+    </div>
+  </section>
+
+  <!-- TAB 4: SYNC, BACKUP & 1.x -->
+  <section id="panel-sync" class="panel" role="tabpanel" aria-labelledby="tab-sync">
+    <div id="variant-b-git-card" class="card">
+      <h2>Optional Sync · How familiar are you with Git?</h2>
+      <p id="git-setup-guidance" role="status" class="muted"></p>
+      <p class="muted">You can keep AIKB completely local and move via portable backups, or connect a Git remote when ready.</p>
+      <div class="btn-row">
+        <button class="btn git-lvl-btn" data-level="1" type="button">1 · New to Git</button>
+        <button class="btn git-lvl-btn" data-level="2" type="button">2 · Basic</button>
+        <button class="btn git-lvl-btn" data-level="3" type="button">3 · Comfortable</button>
+        <button class="btn git-lvl-btn" data-level="4" type="button">4 · Expert (Direct URL)</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card" id="record-backup-card" hidden>
+        <h2>Backup &amp; Restore</h2>
+        <p class="muted">Backups hold your notes and memories in readable form. Keep them somewhere private.</p>
+        <div class="btn-row" id="record-backup-actions"></div>
+        <div id="record-backup-result" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" id="convert-copy-card" hidden>
+        <h2>Convert a copy</h2>
+        <p class="muted">AIKB has a new way to store memories, with undo, history and safer sync. This makes a new folder that uses it. Your current folder is only read, and stays as your way back.</p>
+        <div class="btn-row" id="convert-copy-actions"></div>
+        <div id="convert-copy-result" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" id="legacy-backup-card">
+        <h2>Portable Backup &amp; Restore (Zero DB)</h2>
+        <p class="muted">Exports canonical Markdown (including migrated notes) and portable history receipts. Backups may contain private knowledge. Assistant grants and local credentials are excluded.</p>
+        <div class="btn-row">
+          <button class="btn primary" id="btn-export-backup" type="button">Create Portable Backup</button>
+          <button class="btn" id="btn-verify-restore" type="button" disabled>Check this backup restores (in a temporary folder)</button>
+        </div>
+        <pre id="backup-output" style="margin-top:10px;">No backup created in this session yet.</pre>
+      </div>
+
+      <div class="card">
+        <h2>Verify Git Remote (GitHub, Forgejo, GitLab, Gitea, Custom)</h2>
+        <label for="remote-provider">Provider</label>
+        <select id="remote-provider">
+          <option value="github">GitHub</option>
+          <option value="forgejo">Forgejo (self-hosted)</option>
+          <option value="gitea">Gitea (self-hosted)</option>
+          <option value="gitlab">GitLab</option>
+          <option value="custom">Custom Git SSH/HTTPS</option>
+        </select>
+        <label for="remote-url">Remote URL</label>
+        <input id="remote-url" type="text" placeholder="https://git.home.example:8443/team/aikb.git">
+        <p class="muted" id="sync-help">Configure a private Git remote in the workspace and review and commit changes in Git before syncing. AIKB verifies repository visibility using installed Git credentials or GitHub CLI authentication.</p>
+        <label for="sync-remote-name">Configured Git remote</label><input id="sync-remote-name" type="text" value="origin">
+        <label class="check-inline"><input id="sync-push" type="checkbox"> <span id="sync-push-text">Allow uploading committed changes to the verified private remote</span></label>
+        <label class="check-inline" id="legacy-clients-label"><input id="legacy-clients-ready" type="checkbox"> For migrated 1.x workspaces, all old clients are updated, guarded, or retired.</label>
+        <button class="btn primary" id="btn-sync" type="button">Sync committed changes</button>
+        <div class="btn-row">
+          <button class="btn primary" id="btn-check-remote" type="button">Check Remote Format</button>
+          <button class="btn" id="btn-push-safety" type="button">Check Current Repo Push Safety</button>
+        </div>
+        <pre id="remote-output" style="margin-top:10px;">Enter a remote URL to validate without uploading anything.</pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Existing AIKB 1.x Folder Adoption &amp; Recovery</h2>
+      <p class="muted">Preview changes read-only first. Applying creates a SHA-256-verified recovery snapshot before writing.</p>
+      <div class="btn-row">
+        <button class="btn primary" id="btn-mig-preview" type="button">Preview 1.x Upgrade (Read-Only)</button>
+        <button class="btn" id="btn-mig-apply" type="button" disabled>Apply Upgrade with Recovery Copy</button>
+        <button class="btn danger" id="btn-mig-restore" type="button">Restore from Recovery Copy</button>
+      </div>
+      <pre id="mig-output" style="margin-top:10px;">Click “Preview 1.x Upgrade” to inspect workspace format and hooks.</pre>
+    </div>
+  </section>
+
+  <!-- TAB 5: DIAGNOSTICS & SUPPORT -->
+  <section id="panel-support" class="panel" role="tabpanel" aria-labelledby="tab-support">
+    <div class="card">
+      <h2>Redacted Support Bundle (Allowlist-Only)</h2>
+      <p class="muted">Includes only workspace metadata, format version, and scrubbed diagnostics. Excludes all personal/work Markdown memories, secrets, and Git credentials.</p>
+      <div class="btn-row">
+        <button class="btn" id="btn-sup-preview" type="button">Preview Included Files</button>
+        <button class="btn primary" id="btn-sup-export" type="button">Export &amp; Verify Support Bundle</button>
+      </div>
+      <pre id="support-output" style="margin-top:10px;">Preview or export a redacted support bundle to inspect its contents.</pre>
+    </div>
+  </section>
+</main>
+
+<dialog id="record-dialog" class="card" style="color: var(--fg); max-width: min(90vw, 520px); margin: auto;" aria-labelledby="record-dialog-title" aria-describedby="record-dialog-text">
+  <h2 id="record-dialog-title"></h2>
+  <p id="record-dialog-text" style="white-space: pre-wrap"></p>
+  <form method="dialog" class="btn-row">
+    <button class="btn" value="cancel" autofocus>Cancel</button>
+    <button class="btn primary" value="confirm" id="record-dialog-confirm">Continue</button>
+  </form>
+</dialog>
+<script src="record_owner.js"></script>
+<script src="backup_window.js"></script>
+<script>
+let STATE = null;
+let CURRENT_PREVIEW = null;
+let LAST_BACKUP_NAME = null;
+let LAST_MIG_PREVIEW_ID = null;
+
+function announce(msg, kind) {
+  const el = document.getElementById("live-status");
+  el.className = "sr-live" + (kind ? " banner " + kind : "");
+  el.textContent = msg;
+}
+
+function applyThemeTokens(name) {
+  if (!STATE || !STATE.themes || !STATE.themes[name]) return;
+  const t = STATE.themes[name];
+  const r = document.documentElement.style;
+  r.setProperty("color-scheme", name.includes("light") ? "light" : "dark");
+  const map = {
+    "--bg": t.bg, "--surface": t.surface, "--surface-active": t.surface_active,
+    "--fg": t.fg, "--fg-muted": t.fg_muted, "--accent": t.accent,
+    "--accent-hover": t.accent_hover, "--accent-fg": t.accent_fg,
+    "--border": t.border, "--border-subtle": t.border_subtle, "--divider": t.divider,
+    "--warn-bg": t.warn_bg, "--warn-fg": t.warn_fg, "--warn-border": t.warn_border,
+    "--err-bg": t.err_bg, "--err-fg": t.err_fg, "--err-border": t.err_border,
+    "--ok-bg": t.ok_bg, "--ok-fg": t.ok_fg, "--ok-border": t.ok_border,
+  };
+  Object.entries(map).forEach(([k, v]) => r.setProperty(k, v));
+}
+
+function switchTab(tabId) {
+  document.querySelectorAll('button[role="tab"]').forEach(b => {
+    const active = b.id === tabId;
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    const panel = document.getElementById(b.getAttribute("aria-controls"));
+    if (panel) panel.classList.toggle("active", active);
+  });
+}
+
+function renderOverview() {
+  if (!STATE) return;
+  const prefs = STATE.prefs || {};
+  const ws = STATE.workspace || {};
+  document.getElementById("git-setup-guidance").textContent = (STATE.git_setup || {}).guidance || "";
+  document.getElementById("theme-select").value = prefs.theme || "dark";
+  applyThemeTokens(prefs.theme || "dark");
+
+  const variant = prefs.variant || "B";
+  document.getElementById("badge-variant").textContent = "Variant " + variant;
+  const memCount = ws.active_memory_count || 0;
+  document.getElementById("badge-ws").textContent =
+    memCount + (memCount === 1 ? " memory" : " memories") + " · " + (ws.history_healthy ? "History OK" : "History Paused");
+  document.getElementById("badge-ws").className = "badge " + (ws.history_healthy ? "ok" : "err");
+
+  document.getElementById("variant-a-git-card").style.display = variant === "A" ? "block" : "none";
+  document.getElementById("variant-b-git-card").style.display = variant === "B" ? "block" : "none";
+
+  const cloud = STATE.cloud_sync || {};
+  const cb = document.getElementById("cloud-banner");
+  if (cloud.detected) {
+    cb.style.display = "block";
+    cb.textContent = "Cloud-synced folder detected (" + (cloud.provider || "unknown") + "): automatic Git publishing is suspended to prevent duplicate sync conflicts.";
+  } else {
+    cb.style.display = "none";
+  }
+
+  document.getElementById("start-summary").textContent =
+    "Workspace ID: " + ws.workspace_id +
+    " | Path: " + ws.workspace_dir +
+    " | Format: v" + ((STATE.migration_inspect && STATE.migration_inspect.format_version) || 2) +
+    " | Git guidance level: " + (prefs.guidance_level || "not set") +
+    " | Capture paused: " + (ws.capture_paused ? "yes" : "no");
+
+  document.getElementById("mcp-cmd-template").textContent = STATE.mcp_command_template || "";
+  document.getElementById("btn-toggle-pause").textContent = ws.capture_paused ? "Resume Capture" : "Pause Capture";
+
+  document.getElementById("legacy-memory-inputs").style.display = ws.format3 ? "none" : "";
+  document.getElementById("record-inputs").hidden = !ws.format3;
+  if (ws.format3) {
+    document.getElementById("btn-sync").textContent = "Sync now";
+    document.getElementById("btn-sync").dataset.records = "yes";
+    document.getElementById("sync-help").textContent = "Add a private Git remote to this folder first. AIKB then commits and syncs its own memory files. Commit your notes in Git yourself; they sync along with them.";
+    document.getElementById("sync-push-text").textContent = "Upload my changes, if AIKB can confirm that the remote is private";
+    document.getElementById("legacy-clients-label").style.display = "none";
+  }
+  document.getElementById("memory-heading").textContent = ws.format3 ? "Memories and history" : "Approved Memories & Receipts";
+  document.getElementById("record-filters").hidden = !ws.format3;
+  document.getElementById("legacy-backup-card").hidden = !!ws.format3;
+  document.getElementById("record-backup-card").hidden = !ws.format3;
+  document.getElementById("convert-copy-card").hidden = !!ws.format3 || (STATE.migration_inspect?.compatibility || {}).workspace_format !== 2;
+  if (ws.format3) renderRecordMemories(ws);
+  else renderMemories(ws);
+  renderAssistants(ws);
+}
+
+function renderMemories(ws) {
+  const host = document.getElementById("memories-list");
+  host.textContent = "";
+  const mems = ws.active_memories || [];
+  if (!mems.length) {
+    host.textContent = "No approved memories saved yet. Try the sample memory above to test end-to-end.";
+    return;
+  }
+  mems.forEach(m => {
+    const row = document.createElement("div");
+    row.className = "item-row";
+
+    const title = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = m.predicate + ": ";
+    title.appendChild(strong);
+    title.appendChild(document.createTextNode(m.value + " "));
+    if (m.user_corrected) {
+      const b = document.createElement("span");
+      b.className = "badge ok";
+      b.textContent = "user-corrected";
+      title.appendChild(b);
+    }
+    row.appendChild(title);
+
+    const meta = document.createElement("div");
+    meta.className = "muted";
+    meta.textContent = "File: " + m.target_file + " · Domain: " + m.domain + " · Sources: " + ((m.sources || []).join(", ") || "approved");
+    row.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "btn-row";
+
+    const corrInput = document.createElement("input");
+    corrInput.type = "text";
+    corrInput.value = m.value;
+    corrInput.setAttribute("aria-label", "Corrected value for " + m.predicate);
+    corrInput.style.flex = "1";
+    actions.appendChild(corrInput);
+
+    const btnCorr = document.createElement("button");
+    btnCorr.className = "btn";
+    btnCorr.type = "button";
+    btnCorr.textContent = "Save Correction";
+    btnCorr.addEventListener("click", async () => {
+      const res = await window.pywebview.api.correct_memory(m.claim_id, corrInput.value);
+      announce(res.status === "ok" ? "Correction saved to " + res.target_file : (res.display_message || "Correction failed"), res.status === "ok" ? "ok" : "err");
+      await refreshAll();
+    });
+    actions.appendChild(btnCorr);
+
+    const btnView = document.createElement("button");
+    btnView.className = "btn";
+    btnView.type = "button";
+    btnView.textContent = "View Markdown";
+    btnView.addEventListener("click", async () => {
+      const res = await window.pywebview.api.read_canonical_file(m.target_file);
+      if (res.status === "ok") {
+        document.getElementById("file-viewer-box").style.display = "block";
+        document.getElementById("file-viewer-title").textContent = res.file;
+        document.getElementById("file-viewer-content").textContent = res.content;
+      }
+    });
+    actions.appendChild(btnView);
+
+    row.appendChild(actions);
+    host.appendChild(row);
+  });
+
+  const receipts = (ws.receipts || []).filter(r => !r.undone);
+  if (receipts.length) {
+    const rTitle = document.createElement("h3");
+    rTitle.style.marginTop = "14px";
+    rTitle.textContent = "Portable Decision Receipts (" + receipts.length + ")";
+    host.appendChild(rTitle);
+    receipts.slice(-5).reverse().forEach(r => {
+      const rRow = document.createElement("div");
+      rRow.className = "item-row";
+      const txt = document.createElement("span");
+      txt.textContent = r.id + " · " + r.connection + " · " + r.decision_count + " decision(s)";
+      rRow.appendChild(txt);
+      const btns = document.createElement("div");
+      btns.className = "btn-row";
+      const btnUndo = document.createElement("button");
+      btnUndo.className = "btn danger";
+      btnUndo.type = "button";
+      btnUndo.textContent = "Undo Receipt";
+      btnUndo.addEventListener("click", async () => {
+        const res = await window.pywebview.api.undo_receipt(r.id);
+        announce(res.status === "ok" ? "Undid receipt " + r.id : "Undo failed", res.status === "ok" ? "ok" : "err");
+        await refreshAll();
+      });
+      btns.appendChild(btnUndo);
+      const btnRead = document.createElement("button");
+      btnRead.className = "btn";
+      btnRead.type = "button";
+      btnRead.textContent = "Inspect Receipt";
+      btnRead.addEventListener("click", async () => {
+        const res = await window.pywebview.api.read_canonical_file(r.file);
+        if (res.status === "ok") {
+          document.getElementById("file-viewer-box").style.display = "block";
+          document.getElementById("file-viewer-title").textContent = res.file;
+          document.getElementById("file-viewer-content").textContent = res.content;
+        }
+      });
+      btns.appendChild(btnRead);
+      rRow.appendChild(btns);
+      host.appendChild(rRow);
+    });
+  }
+}
+
+function renderAssistants(ws) {
+  const host = document.getElementById("assistants-list");
+  host.textContent = "";
+  if (ws.grant_problem) {
+    const warning = document.createElement("p");
+    warning.textContent = ws.grant_problem;
+    warning.setAttribute("role", "status");
+    host.appendChild(warning);
+  }
+  const grants = ws.grants || {};
+  Object.keys(grants).sort().forEach(aid => {
+    const g = grants[aid];
+    const row = document.createElement("div");
+    row.className = "item-row";
+
+    const head = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = aid + " ";
+    head.appendChild(strong);
+    const badge = document.createElement("span");
+    badge.className = "badge " + (g.mode === "none" ? "warn" : "ok");
+    badge.textContent = g.mode + (g.domains && g.domains.length ? " (" + g.domains.join(", ") + ")" : "");
+    head.appendChild(badge);
+    row.appendChild(head);
+
+    const ctrls = document.createElement("div");
+    ctrls.className = "btn-row";
+
+    const sel = document.createElement("select");
+    sel.style.width = "auto";
+    sel.setAttribute("aria-label", aid + " access mode");
+    ["none", "read-only", "read-write"].forEach(m => {
+      const opt = document.createElement("option");
+      opt.value = m; opt.textContent = m;
+      if (g.mode === m) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    ctrls.appendChild(sel);
+
+    const scopeInputs = [];
+    (ws.available_domains || ["personal", "work"]).forEach(scope => {
+      const cb = document.createElement("input");
+      cb.type = "checkbox"; cb.checked = (g.domains || []).includes(scope);
+      const label = document.createElement("label");
+      label.className = "check-inline";
+      label.appendChild(cb);
+      label.appendChild(document.createTextNode(scope === "legacy-root" ? "Workspace Markdown" : scope));
+      ctrls.appendChild(label);
+      scopeInputs.push([scope, cb]);
+    });
+
+    const btnSave = document.createElement("button");
+    btnSave.className = "btn primary"; btnSave.type = "button"; btnSave.textContent = "Save Grant";
+    btnSave.addEventListener("click", async () => {
+      const doms = scopeInputs.filter(([scope, cb]) => cb.checked).map(([scope]) => scope);
+      const res = await window.pywebview.api.set_assistant_access(aid, sel.value, doms, g.projects ?? null);
+      if (res.status !== "ok") { announce(res.reason || res.message || "Grant could not be saved", "warn"); return; }
+      announce("Updated access for " + aid + " to " + sel.value, "ok");
+      await refreshAll();
+    });
+    ctrls.appendChild(btnSave);
+
+    const btnDisc = document.createElement("button");
+    btnDisc.className = "btn danger"; btnDisc.type = "button"; btnDisc.textContent = "Disconnect";
+    btnDisc.addEventListener("click", async () => {
+      const res = await window.pywebview.api.disconnect_assistant(aid);
+      announce(res.disclosure || ("Disconnected " + aid), "warn");
+      await refreshAll();
+    });
+    ctrls.appendChild(btnDisc);
+
+    row.appendChild(ctrls);
+    host.appendChild(row);
+  });
+}
+
+function renderStagedPreview(prev) {
+  CURRENT_PREVIEW = prev;
+  const host = document.getElementById("staged-container");
+  host.textContent = "";
+  if (!prev || prev.status !== "ok") {
+    host.textContent = (prev && prev.display_message) || "No pending preview.";
+    return;
+  }
+  const summary = document.createElement("div");
+  summary.className = "muted";
+  summary.style.marginBottom = "8px";
+  summary.textContent = "Preview " + prev.preview_id + " · total=" + prev.counts.total + ", blocked=" + prev.counts.blocked;
+  host.appendChild(summary);
+
+  const selects = {};
+  (prev.items || []).forEach(it => {
+    const row = document.createElement("div");
+    row.className = "item-row";
+    const line = document.createElement("div");
+    const stBadge = document.createElement("span");
+    stBadge.className = "badge " + (it.screening.status === "blocked" ? "err" : "ok");
+    stBadge.textContent = it.screening.status + " / " + it.reconcile_status;
+    line.appendChild(stBadge);
+    line.appendChild(document.createTextNode(" " + it.predicate + ": " + it.value));
+    row.appendChild(line);
+
+    const dest = document.createElement("div");
+    dest.className = "muted";
+    dest.textContent = "Destination: " + it.target_file + (it.screening.reasons.length ? " · Blocked: " + it.screening.reasons.join("; ") : "");
+    row.appendChild(dest);
+
+    const sel = document.createElement("select");
+    sel.style.marginTop = "6px";
+    const opts = it.approvable ? ["accept", "reject", "defer"] : ["defer", "reject"];
+    opts.forEach(o => {
+      const opt = document.createElement("option");
+      opt.value = o; opt.textContent = o;
+      sel.appendChild(opt);
+    });
+    selects[it.revision_key] = sel;
+    row.appendChild(sel);
+    host.appendChild(row);
+  });
+
+  const actions = document.createElement("div");
+  actions.className = "btn-row";
+  const btnApply = document.createElement("button");
+  btnApply.className = "btn primary"; btnApply.type = "button"; btnApply.textContent = "Apply Decisions";
+  btnApply.addEventListener("click", async () => {
+    const decs = {};
+    Object.entries(selects).forEach(([rk, sel]) => { decs[rk] = sel.value; });
+    const res = await window.pywebview.api.apply_preview(prev.preview_id, decs);
+    announce(res.status === "ok" ? "Applied preview cleanly (receipt " + res.receipt_id + ")." : (res.display_message || "Apply failed"), res.status === "ok" ? "ok" : "err");
+    CURRENT_PREVIEW = null;
+    host.textContent = "Preview applied. Check Approved Memories below.";
+    await refreshAll();
+  });
+  actions.appendChild(btnApply);
+
+  const btnCancel = document.createElement("button");
+  btnCancel.className = "btn danger"; btnCancel.type = "button"; btnCancel.textContent = "Cancel & Discard Staging";
+  btnCancel.addEventListener("click", async () => {
+    await window.pywebview.api.cancel_preview(prev.preview_id);
+    CURRENT_PREVIEW = null;
+    host.textContent = "Preview discarded. Workspace untouched.";
+    announce("Pending preview discarded.", "warn");
+  });
+  actions.appendChild(btnCancel);
+  host.appendChild(actions);
+}
+
+async function refreshAll() {
+  STATE = await window.pywebview.api.get_overview();
+  renderOverview();
+}
+
+function wireEvents() {
+  wireRecordEvents();
+  wireBackupEvents();
+
+  document.querySelectorAll('button[role="tab"]').forEach(b => {
+    b.addEventListener("click", () => {
+      switchTab(b.id);
+      if (b.id === "tab-memories" && STATE?.workspace?.format3) loadRecordPage();
+    });
+  });
+  document.getElementById("theme-select").addEventListener("change", async (e) => {
+    await window.pywebview.api.set_preferences(e.target.value, null, null, null);
+    await refreshAll();
+    announce("Switched theme to " + e.target.value, "ok");
+  });
+  document.getElementById("btn-refresh").addEventListener("click", refreshAll);
+
+  document.getElementById("start-new").addEventListener("click", async () => {
+    await window.pywebview.api.set_preferences(null, null, "new", null);
+    switchTab("tab-memories");
+    announce("Starting fresh workspace flow — try or add your first memory.", "ok");
+  });
+  document.getElementById("start-1x").addEventListener("click", async () => {
+    await window.pywebview.api.set_preferences(null, null, "existing-1x", null);
+    switchTab("tab-sync");
+    announce("Switched to Existing 1.x adoption preview.", "ok");
+  });
+  document.getElementById("start-returning").addEventListener("click", async () => {
+    await window.pywebview.api.set_preferences(null, null, "returning", null);
+    switchTab("tab-sync");
+    announce("Switched to Backup & Remote Sync setup.", "ok");
+  });
+  document.querySelectorAll(".git-lvl-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const lvl = parseInt(btn.dataset.level, 10);
+      await window.pywebview.api.set_preferences(null, lvl, null, null);
+      await refreshAll();
+      announce("Saved Git guidance level " + lvl + " locally.", "ok");
+    });
+  });
+
+  document.getElementById("btn-sample").addEventListener("click", async () => {
+    const res = await window.pywebview.api.preview_sample("personal");
+    renderStagedPreview(res);
+    announce("Sample memory screened and staged for review.", "ok");
+  });
+  document.getElementById("btn-typed").addEventListener("click", async () => {
+    const val = document.getElementById("typed-value").value;
+    const dom = document.getElementById("typed-domain").value;
+    const pred = document.getElementById("typed-predicate").value;
+    const res = await window.pywebview.api.preview_typed(val, dom, null, pred);
+    renderStagedPreview(res);
+    announce("Typed preference screened and staged.", "ok");
+  });
+  document.getElementById("btn-paste").addEventListener("click", async () => {
+    const raw = document.getElementById("paste-text").value;
+    const dom = document.getElementById("typed-domain").value;
+    const res = await window.pywebview.api.preview_paste(raw, dom, null);
+    renderStagedPreview(res);
+    announce("Pasted items screened locally and staged.", "ok");
+  });
+
+  document.getElementById("btn-toggle-pause").addEventListener("click", async () => {
+    const next = !(STATE && STATE.workspace && STATE.workspace.capture_paused);
+    await window.pywebview.api.set_capture_paused(next);
+    await refreshAll();
+    announce(next ? "Memory capture paused." : "Memory capture resumed.", "warn");
+  });
+
+  document.getElementById("btn-mcp-search").addEventListener("click", async () => {
+    const aid = document.getElementById("test-assistant").value;
+    const q = document.getElementById("test-query").value;
+    const res = await window.pywebview.api.mcp_test_call(aid, "aikb_search", { query: q });
+    document.getElementById("mcp-test-output").textContent = res.text;
+    announce(res.is_error ? "Retrieval denied for " + aid : "Retrieval succeeded for " + aid, res.is_error ? "warn" : "ok");
+  });
+  document.getElementById("btn-mcp-status").addEventListener("click", async () => {
+    const aid = document.getElementById("test-assistant").value;
+    const res = await window.pywebview.api.mcp_test_call(aid, "aikb_access_status", {});
+    document.getElementById("mcp-test-output").textContent = res.text;
+  });
+
+  document.getElementById("btn-export-backup").addEventListener("click", async () => {
+    const res = await window.pywebview.api.export_portable_backup("aikb-backup");
+    document.getElementById("backup-output").textContent = JSON.stringify(res, null, 2);
+    if (res.status === "ok" && res.archive_path) {
+      LAST_BACKUP_NAME = res.archive_path.split("/").pop();
+      document.getElementById("btn-verify-restore").disabled = false;
+      announce("Portable backup created: " + LAST_BACKUP_NAME, "ok");
+    }
+  });
+  document.getElementById("btn-verify-restore").addEventListener("click", async () => {
+    if (!LAST_BACKUP_NAME) return;
+    const res = await window.pywebview.api.restore_portable_backup_to_sandbox(LAST_BACKUP_NAME);
+    document.getElementById("backup-output").textContent = JSON.stringify(res, null, 2);
+    announce(res.status === "ok" ? "Verified zero-DB portable restore in isolated sandbox." : "Restore check failed.", res.status === "ok" ? "ok" : "err");
+  });
+
+  document.getElementById("btn-check-remote").addEventListener("click", async () => {
+    const prov = document.getElementById("remote-provider").value;
+    const url = document.getElementById("remote-url").value;
+    const res = await window.pywebview.api.verify_remote_url(prov, url);
+    document.getElementById("remote-output").textContent = JSON.stringify(res, null, 2);
+  });
+  document.getElementById("btn-push-safety").addEventListener("click", async () => {
+    const res = await window.pywebview.api.evaluate_git_push_safety(document.getElementById("sync-remote-name").value);
+    document.getElementById("remote-output").textContent = JSON.stringify(res, null, 2);
+  });
+
+  document.getElementById("btn-sync").addEventListener("click", async () => {
+    const button = document.getElementById("btn-sync");
+    const output = document.getElementById("remote-output");
+    button.disabled = true;
+    output.textContent = button.dataset.records ? "Syncing…" : "Checking and synchronizing committed changes…";
+    try {
+      const res = await window.pywebview.api.sync_committed(document.getElementById("sync-remote-name").value,
+                                                           document.getElementById("sync-push").checked,
+                                                           document.getElementById("legacy-clients-ready").checked);
+      output.textContent = button.dataset.records ? recordSyncText(res) : JSON.stringify(res, null, 2);
+      if (!button.dataset.records) document.getElementById("sync-push").checked = false;
+      await refreshAll();
+    } catch (e) { output.textContent = "Sync could not finish. Check Git and the remote."; }
+    finally { button.disabled = false; }
+  });
+
+  document.getElementById("btn-mig-preview").addEventListener("click", async () => {
+    const res = await window.pywebview.api.preview_migration();
+    document.getElementById("mig-output").textContent = JSON.stringify(res, null, 2);
+    LAST_MIG_PREVIEW_ID = res.preview_id || null;
+    document.getElementById("btn-mig-apply").disabled = !LAST_MIG_PREVIEW_ID;
+  });
+  document.getElementById("btn-mig-apply").addEventListener("click", async () => {
+    if (!LAST_MIG_PREVIEW_ID) return;
+    const res = await window.pywebview.api.apply_migration(LAST_MIG_PREVIEW_ID);
+    document.getElementById("mig-output").textContent = JSON.stringify(res, null, 2);
+    LAST_MIG_PREVIEW_ID = null;
+    document.getElementById("btn-mig-apply").disabled = true;
+    await refreshAll();
+  });
+  document.getElementById("btn-mig-restore").addEventListener("click", async () => {
+    const res = await window.pywebview.api.restore_migration_recovery();
+    document.getElementById("mig-output").textContent = JSON.stringify(res, null, 2);
+    await refreshAll();
+  });
+
+  document.getElementById("btn-sup-preview").addEventListener("click", async () => {
+    const res = await window.pywebview.api.preview_support_bundle();
+    document.getElementById("support-output").textContent = JSON.stringify(res, null, 2);
+  });
+  document.getElementById("btn-sup-export").addEventListener("click", async () => {
+    const res = await window.pywebview.api.export_support_bundle();
+    document.getElementById("support-output").textContent = JSON.stringify(res, null, 2);
+    announce(res.status === "ok" ? "Redacted support bundle exported and verified." : "Support bundle export failed.", res.status === "ok" ? "ok" : "err");
+  });
+}
+
+window.addEventListener("pywebviewready", async () => {
+  wireEvents();
+  await refreshAll();
+  const modelButton = document.getElementById("btn-model-download");
+  const modelStatus = document.getElementById("model-download-status");
+  function showModel(result) {
+    modelStatus.textContent = result.message;
+    modelButton.disabled = result.status === "unavailable";
+    modelButton.textContent = result.status === "installed" ? "Re-download search model" : "Download search model";
+  }
+  modelButton.addEventListener("click", async () => {
+    modelButton.disabled = true;
+    modelStatus.textContent = "Downloading and verifying the local search model…";
+    try { showModel(await window.pywebview.api.download_search_model()); }
+    catch (e) { showModel({status: "error", message: "Download could not finish. Try again."}); }
+  });
+  try { showModel(await window.pywebview.api.search_model_status()); }
+  catch (e) { modelStatus.textContent = "Local model status is unavailable."; }
+  window.__aikbPreviewReady = true;
+});
+</script>
+</body>
+</html>

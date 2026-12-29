@@ -1,0 +1,6 @@
+# Tested with Python 3.12. Model weights are downloaded separately by explicit user action.
+numpy==2.5.5
+onnxruntime==1.32.0
+tokenizers==1.0.0
+# Certificates from the system, wherever the app runs.
+truststore==0.10.5

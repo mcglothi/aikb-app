@@ -1,0 +1,934 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AIKB · Setup</title>
+<style>
+*{box-sizing:border-box}
+body{background:#05080e;color:#f3f7ff;font:16px/1.5 Arial,sans-serif;margin:auto;max-width:1150px;padding:0 5%}
+header,footer{display:flex;align-items:center;justify-content:space-between;padding:22px 0;gap:15px;border-bottom:1px solid #27313e;flex-wrap:wrap}
+header svg{width:115px;--mark-weight:2.65}
+small,p,summary,li{color:#afbed0}
+main{display:grid;grid-template-columns:33% 1fr;gap:7%;padding:5vh 0}
+aside{background:radial-gradient(ellipse,#112743,transparent 70%);align-self:center}
+aside svg{width:100%}
+h1{font:500 clamp(26px,3.6vw,41px)/1.12 Arial,sans-serif;letter-spacing:-.04em;margin:14px 0 12px}
+b.kicker{color:#a1d6ff;font-size:12px;letter-spacing:.14em;display:block}
+button,select,input[type=text]{font:inherit;color:inherit;border:1px solid #55687f;background:#0b121c;padding:12px 16px;border-radius:12px}
+button,select{cursor:pointer}
+button:hover,button[aria-pressed=true]{border-color:#a1d6ff;background:#10233a}
+button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible,.card[tabindex="-1"]:focus-visible{outline:2px solid #a1d6ff;outline-offset:2px}
+button[aria-pressed=true]:after{content:'';float:right;width:6px;height:11px;border-right:2px solid #a1d6ff;border-bottom:2px solid #a1d6ff;transform:rotate(45deg);margin:3px 2px 0 12px}
+article{display:grid;gap:9px;margin:20px 0}
+article button{text-align:left;width:100%}
+.choice-sub{display:block;font-size:13px;color:#afbed0;margin-top:3px;font-weight:normal}
+.secondary-row{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
+.link-btn{background:transparent;border-color:#4d6076;color:#a1d6ff;padding:8px 12px;font-size:14px}
+footer{border:0;border-top:1px solid #27313e;margin-top:18px}
+.footer-actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#next,.primary{background:#a1d6ff;color:#05080e;font-weight:bold;border-color:#a1d6ff}
+#next:hover,.primary:hover{background:#c2e4ff;border-color:#c2e4ff}
+button:disabled{opacity:.4;cursor:not-allowed}
+summary{cursor:pointer;margin:8px 0}
+select{max-width:220px;font-size:14px;color-scheme:dark;appearance:none;-webkit-appearance:none;padding-right:32px;background-image:linear-gradient(45deg,transparent 50%,#a1d6ff 50%),linear-gradient(135deg,#a1d6ff 50%,transparent 50%);background-position:calc(100% - 16px) 50%,calc(100% - 10px) 50%;background-size:6px 6px,6px 6px;background-repeat:no-repeat}
+select option{background:#0b121c;color:#f3f7ff}
+h1:focus{outline:none}
+.card{border:1px solid #27313e;background:#0b121c;border-radius:12px;padding:14px 16px;margin:14px 0}
+.card p{margin:6px 0}
+.warn{border-color:#6d5126;background:#19130a;color:#ffdca8}
+.warn p,.warn li{color:#ffdca8}
+.err{border-color:#6e2c2c;background:#1b0c0e;color:#ffb4b4}
+.err p,.err li{color:#ffb4b4}
+.ok{border-color:#24523a;background:#0b1a13;color:#b7f0cf}
+.ok p,.ok li{color:#b7f0cf}
+.badge{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid #374455;color:#a1d6ff;margin-right:6px}
+.field{display:grid;gap:6px;margin:12px 0}
+.field label{font-size:14px;color:#afbed0}
+.field input[type=text]{width:100%}
+ul.list{margin:8px 0 4px 18px;padding:0;display:grid;gap:5px}
+.progress{height:6px;background:#152030;border-radius:999px;overflow:hidden;margin:14px 0}
+.progress>div{height:100%;background:#a1d6ff;transition:width .2s ease}
+.meta-bar{display:flex;gap:10px;align-items:center;font-size:13px;color:#afbed0}
+@media(max-width:730px){aside{display:none}main{display:block;padding:3vh 0}}
+</style>
+</head>
+<body>
+<header>
+  <span role="img" aria-label="AIKB">
+    <svg viewBox="-50 -15 100 30" aria-hidden="true">
+      <defs>
+        <linearGradient id="starlight" x2="1" y2=".35">
+          <stop stop-color="#8dafc9"/><stop offset=".48" stop-color="#d1dff0"/><stop offset="1" stop-color="#969abe"/>
+        </linearGradient>
+        <g id="aikb-mark" fill="none" stroke="url(#starlight)" stroke-width="var(--mark-weight,1.85)" stroke-linejoin="round" stroke-linecap="round">
+          <path d="M-46 10 -35 -11 -24 10 M-39 4 H-28 M-14 -10 V10 M-2 -10 V10 M14 -10 2 0 15 10 M26 10 V-10 H37 C46 -10 46 0 37 0 H31 M37 0 C48 0 48 10 37 10 H26"/>
+        </g>
+      </defs>
+      <use href="#aikb-mark"/>
+    </svg>
+  </span>
+  <div class="meta-bar">
+    <small id="hdr-meta">Setup · Offline · Sandbox</small>
+  </div>
+</header>
+
+<main>
+  <aside aria-hidden="true">
+    <svg viewBox="0 0 300 375">
+      <g fill="none" stroke="#92c9ff" stroke-opacity=".35" transform="rotate(-32 150 187)">
+        <ellipse cx="150" cy="187" rx="140" ry="67"/>
+        <ellipse cx="150" cy="187" rx="100" ry="145"/>
+        <circle cx="150" cy="187" r="83"/>
+        <path d="M10 187L150 187 250 187 150 42 67 187 150 270 150 187" />
+        <g fill="#a1d6ff" stroke-width="8">
+          <circle cx="10" cy="187" r="3"/><circle cx="150" cy="42" r="5"/><circle cx="250" cy="187" r="4"/>
+          <circle cx="150" cy="270" r="4"/><circle cx="67" cy="187" r="3"/><circle cx="150" cy="187" r="9"/>
+        </g>
+      </g>
+    </svg>
+  </aside>
+  <section id="screen" aria-live="polite"></section>
+</main>
+
+<script>
+const LEVELS = ['New to Git', 'Heard of it', 'Know the basics', 'Expert'];
+const HOSTS = ['Forgejo', 'GitHub', 'GitLab', 'Gitea', 'Other Git server'];
+const ASSISTANTS = ['Claude Code', 'Codex', 'Gemini CLI'];
+
+const state = {
+  caseId: 'fresh',
+  runtime: null,
+  inspectData: null,
+  screen: 'loading',
+  history: [],
+  flow: 'fresh',          // fresh | attach | upgrade
+  guidance: 0,
+  storage: 0,             // 0 = local, 1 = remote
+  hostIdx: 0,
+  forgejoHost: 'https://forgejo.example.invalid',
+  forgejoRepo: 'morgan/knowledge',
+  sourceType: 'remote',   // remote | folder | backup
+  assistants: [],         // none preselected
+  importLater: true,
+  stayLocal: false,
+  selectedInstall: null,
+  previewRes: null,
+  applyRes: null,
+  verifyRes: null,
+  restoreRes: null,
+  busy: false,
+  errorMsg: '',
+  progressPct: 0,
+  upgradeStep: 0,         // 0=detect, 1=review, 2=backup, 3=update, 4=verify, 5=complete
+  showNoRemoteHelp: false,
+  approveLegacyMigration: false
+};
+
+const el = document.getElementById('screen');
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
+}
+
+async function apiCall(method, ...args) {
+  if (!window.pywebview || !window.pywebview.api) {
+    throw new Error('Python bridge is not available.');
+  }
+  return await window.pywebview.api[method](...args);
+}
+
+function buildChoices(overrides = {}) {
+  return Object.assign({
+    flow: state.flow,
+    guidance_level: state.guidance,
+    storage: state.storage === 1 ? 'remote' : 'local',
+    provider: HOSTS[state.hostIdx],
+    host: state.forgejoHost,
+    repo: state.forgejoRepo,
+    source_type: state.sourceType,
+    assistants: state.assistants.slice(),
+    import_memories_later: state.importLater,
+    stay_local: state.stayLocal,
+    selected_install: state.selectedInstall,
+    approve_legacy_migration: state.approveLegacyMigration
+  }, overrides);
+}
+
+function go(nextScreen, pushHistory = true) {
+  if (pushHistory && state.screen && state.screen !== 'loading' && state.screen !== nextScreen) {
+    state.history.push(state.screen);
+  }
+  state.screen = nextScreen;
+  state.errorMsg = '';
+  render();
+  const h1 = el.querySelector('h1');
+  if (h1) h1.focus();
+}
+
+function goBack() {
+  if (state.history.length > 0) {
+    state.screen = state.history.pop();
+    state.errorMsg = '';
+    render();
+    const h1 = el.querySelector('h1');
+    if (h1) h1.focus();
+  }
+}
+
+function renderAndFocus(selector) {
+  render();
+  if (!selector) return;
+  const target = el.querySelector(selector);
+  if (target) target.focus();
+}
+
+function guidanceSelectHtml() {
+  return `<select id="guidance-select" aria-label="Guidance" onchange="onGuidanceInline(+this.value)">` +
+    LEVELS.map((l, i) => `<option value="${i}" ${i === state.guidance ? 'selected' : ''}>${esc(l)}</option>`).join('') +
+    `</select>`;
+}
+
+window.onGuidanceInline = function(v) {
+  state.guidance = v;
+  renderAndFocus('#guidance-select');
+};
+
+function render() {
+  const d = state.inspectData || {};
+  const vers = d.versions || { legacy: '1.0-demo', target: '2.0-demo', legacy_format: 1, target_format: 2 };
+  const wsFix = d.workspace_fixture || { id: 'demo-42', name: 'Morgan’s AIKB', last_saved: '2026-12-18', memory_count: 1, folder: 'Morgan Lee/Notes – café' };
+  const lv = state.guidance;
+
+  let kicker = 'AIKB / SETUP';
+  let title = '';
+  let body = '';
+  let content = '';
+  let footerLeft = state.history.length ? `<button onclick="goBack()">Back</button>` : `<button disabled>Back</button>`;
+  let footerMid = state.screen !== 'welcome' && state.screen !== 'guidance' ? guidanceSelectHtml() : '';
+  let footerRight = '';
+
+  if (state.screen === 'loading') {
+    kicker = 'AIKB / LOADING';
+    title = 'Inspecting sandbox…';
+    body = 'Checking for existing AIKB installations in the isolated sandbox.';
+    footerRight = '';
+  }
+
+  else if (state.screen === 'welcome') {
+    kicker = 'AIKB / WELCOME';
+    title = 'Welcome to AIKB';
+    body = 'Choose how you want to begin on this computer. All prototype operations run inside an isolated sandbox.';
+    content = `
+      <article>
+        <button onclick="startFresh()">
+          <strong>I’m new to AIKB</strong>
+          <span class="choice-sub">Start a knowledge base on this computer.</span>
+        </button>
+        <button onclick="startAttach()">
+          <strong>I already use AIKB</strong>
+          <span class="choice-sub">Bring my knowledge to this computer.</span>
+        </button>
+      </article>
+      <div class="secondary-row">
+        <button class="link-btn" onclick="findExistingInstall()">Find an existing installation</button>
+      </div>`;
+    footerLeft = `<button disabled>Back</button>`;
+    footerRight = '';
+  }
+
+  else if (state.screen === 'multiple') {
+    kicker = 'AIKB / INSTALLATIONS';
+    title = 'Choose an installation';
+    body = 'More than one AIKB installation was found in the sandbox. Select the one you want to work with.';
+    const installs = d.installations || [];
+    content = `<article role="group" aria-label="Detected installations">` + installs.map((inst, idx) => `
+      <button type="button" data-install-idx="${idx}" aria-pressed="${state.selectedInstall === inst.path}" onclick="pickInstall(${idx})">
+        <strong>${esc(inst.name)}</strong> (${esc(inst.app_version)} · format ${inst.format_version})
+        <span class="choice-sub">${esc(inst.path)}</span>
+      </button>`).join('') + `</article>`;
+    footerRight = `<button id="next" ${state.selectedInstall ? '' : 'disabled'} onclick="confirmInstallSelection()">Continue →</button>`;
+  }
+
+  else if (state.screen === 'current') {
+    const inst = (d.installations || [])[0] || {};
+    kicker = 'AIKB / READY';
+    title = 'AIKB is up to date';
+    body = `Opened ${esc(inst.name || wsFix.name)} normally. No migration needed and no duplicate hooks created.`;
+    content = `
+      <div class="card ok">
+        <p><span class="badge">App ${esc(inst.app_version || vers.target)}</span><span class="badge">Format ${inst.format_version || vers.target_format}</span></p>
+        <p><strong>Folder:</strong> ${esc(inst.path || d.default_folder)}</p>
+        <p><strong>Workspace ID:</strong> ${esc(inst.workspace_id || wsFix.id)} · <strong>Hook:</strong> ${esc(inst.hook || 'user-managed')}</p>
+      </div>`;
+    footerRight = `<button id="next" onclick="runVerifyNow()">Verify workspace</button>`;
+  }
+
+  else if (state.screen === 'future_readonly') {
+    const inst = (d.installations || [])[0] || {};
+    kicker = 'AIKB / READ-ONLY';
+    title = 'Newer workspace format detected';
+    body = `This workspace uses format ${inst.format_version || 3} (${esc(inst.app_version || '3.0-demo')}), which is newer than this app supports (format ${vers.target_format}). It is open in read-only mode so nothing is damaged.`;
+    content = `
+      <div class="card warn" role="status">
+        <p><strong>Read-only protection active</strong></p>
+        <p>Folder: ${esc(inst.path || d.default_folder)}</p>
+        <p>Update the AIKB desktop app to a version supporting format ${inst.format_version || 3} to make changes.</p>
+      </div>`;
+    footerRight = `<button id="next" disabled>Write disabled</button>`;
+  }
+
+  else if (state.screen === 'guidance') {
+    kicker = 'AIKB / GUIDANCE';
+    title = 'How familiar are you with Git?';
+    body = 'Git keeps a history of changes to your files. Your answer only changes how we explain setup. You can switch anytime.';
+    content = `
+      <article role="group" aria-label="Git familiarity">
+        ${LEVELS.map((l, i) => `<button type="button" aria-pressed="${i === lv}" onclick="pickGuidance(${i})">${esc(l)}</button>`).join('')}
+      </article>
+      <p><small>All four levels share the same permissions, privacy warnings, and outcomes. A backup is a separate recovery copy, distinct from sync.</small></p>`;
+    footerRight = `<button class="link-btn" onclick="skipGuidance()">Skip</button><button id="next" onclick="afterGuidance()">Continue →</button>`;
+  }
+
+  else if (state.screen === 'storage') {
+    kicker = 'AIKB / STORAGE';
+    title = [
+      'Where would you like to keep your memories?',
+      'How should AIKB save your files?',
+      'How do you want to set up your repository?',
+      'Configure workspace and remote'
+    ][lv];
+    body = [
+      'Think of a notebook with a page for every change. Keep it here, or connect a private copy you can open on another computer.',
+      'Git can track changes on this computer without an online account. Connect a service if you want to sync.',
+      'Create a local Git repository or link an existing private remote over HTTPS or SSH.',
+      'Initialize locally or configure origin. Template updates stay separate. Inspect push targets before enabling sync.'
+    ][lv];
+    const choices = lv < 2
+      ? ['Only on this computer', 'Connect a private copy for syncing']
+      : ['Local Git repository', 'Connect a private remote'];
+    content = `
+      <article role="group" aria-label="Storage options">
+        ${choices.map((c, i) => `<button type="button" aria-pressed="${i === state.storage}" onclick="pickStorage(${i})">${esc(c)}</button>`).join('')}
+      </article>
+      <details><summary>Technical details</summary>
+        <p>Local Markdown with Git history. Verify every push URL. Keep upstream read-only. Sync and backup are separate.</p>
+      </details>`;
+    footerRight = `<button id="next" onclick="afterStorage()">Continue →</button>`;
+  }
+
+  else if (state.screen === 'source_pick') {
+    kicker = 'AIKB / ANOTHER COMPUTER';
+    title = 'Where is your knowledge?';
+    body = 'Choose where your existing AIKB knowledge base lives. Sync and backup are separate — if you have no remote, you can restore from a backup archive.';
+    const opts = [
+      ['remote', 'Private Git server', 'Connect Forgejo, GitHub, GitLab, Gitea, or another private Git server.'],
+      ['folder', 'Existing folder', 'Open an existing local AIKB folder in place without moving or overwriting it.'],
+      ['backup', 'Backup', 'Restore a separate recovery archive into a clean folder on this computer.']
+    ];
+    content = `
+      <article role="group" aria-label="Knowledge source">
+        ${opts.map(([val, lbl, sub]) => `
+          <button type="button" data-source="${val}" aria-pressed="${state.sourceType === val}" onclick="pickSourceType('${val}')">
+            <strong>${lbl}</strong>
+            <span class="choice-sub">${sub}</span>
+          </button>`).join('')}
+      </article>
+      <div class="secondary-row">
+        <button type="button" id="toggle-no-remote-help" class="link-btn" aria-expanded="${state.showNoRemoteHelp}" onclick="toggleNoRemoteHelp()">No remote? How to make a backup on your old computer</button>
+      </div>
+      ${state.showNoRemoteHelp ? `<div class="card"><p><strong>Backup on your old computer:</strong> Open AIKB → Settings → Create recovery copy. Copy the resulting <code>.zip</code> archive to this computer, then choose <strong>Backup</strong> above.</p></div>` : ''}`;
+    footerRight = `<button id="next" onclick="afterSourcePick()">Continue →</button>`;
+  }
+
+  else if (state.screen === 'provider') {
+    kicker = 'AIKB / SERVICE';
+    title = lv < 2 ? 'Which service do you use?' : 'Choose a Git host';
+    body = [
+      'Choose the service where you keep your private copy. If you’re unsure, you can start on this computer.',
+      'Choose a hosting service. It can be one you run yourself.',
+      'Select your provider, then choose your server and repository.',
+      'Use provider discovery or configure a custom SSH or HTTPS remote.'
+    ][lv];
+    const hostName = HOSTS[state.hostIdx];
+    const helper = ['Forgejo', 'Gitea'].includes(hostName)
+      ? 'Next, enter the address of your server.'
+      : state.hostIdx === 2
+      ? 'Choose GitLab.com or your own server.'
+      : state.hostIdx === 4
+      ? 'Automatic sync stays off until privacy can be verified.'
+      : 'Next, connect your account.';
+    const forgejoFields = (hostName === 'Forgejo' || hostName === 'Gitea') ? `
+      <div class="card">
+        <span class="badge">[Simulated] Fixture discovery</span>
+        <div class="field">
+          <label for="f-host">Server address</label>
+          <input id="f-host" type="text" value="${esc(state.forgejoHost)}" oninput="state.forgejoHost=this.value">
+        </div>
+        <div class="field">
+          <label for="f-repo">Choose repository</label>
+          <input id="f-repo" type="text" value="${esc(state.forgejoRepo)}" oninput="state.forgejoRepo=this.value">
+        </div>
+      </div>` : '';
+    const rcheck = state.previewRes && state.previewRes.data && state.previewRes.data.remote_check;
+    const blockCard = (state.previewRes && state.previewRes.status === 'blocked' && rcheck) ? `
+      <div class="card warn" role="alert" tabindex="-1">
+        <p><strong>${esc(rcheck.visibility.toUpperCase())} destination — automatic upload disabled</strong></p>
+        <p>${esc(rcheck.message)}</p>
+        <div class="secondary-row">
+          <button type="button" onclick="checkProviderAndContinue()">Retry</button>
+          <button type="button" class="primary" onclick="chooseStayLocal()">Stay local</button>
+        </div>
+      </div>` : '';
+    content = `
+      <article role="group" aria-label="Git hosting providers">
+        ${HOSTS.map((h, i) => `<button type="button" aria-pressed="${i === state.hostIdx}" onclick="pickHost(${i})">${esc(h)}</button>`).join('')}
+      </article>
+      <p>${helper}</p>
+      ${forgejoFields}
+      ${blockCard}
+      <details><summary>Technical details</summary>
+        <p>AIKB simulates identity and visibility checks for every push destination. Public or unknown targets never auto-upload.</p>
+      </details>`;
+    footerRight = `<button id="next" onclick="checkProviderAndContinue()">Continue →</button>`;
+  }
+
+  else if (state.screen === 'confirm_kb') {
+    kicker = 'AIKB / CONFIRM';
+    title = 'Confirm your knowledge base';
+    body = 'Review the knowledge base details before attaching. Your workspace ID, Markdown notes, history, rejection decisions and preferences are preserved.';
+    const dest = (state.previewRes && state.previewRes.data && state.previewRes.data.target_folder) || d.default_folder;
+    const isLegacy = state.previewRes && state.previewRes.data && state.previewRes.data.requires_legacy_migration;
+    content = `
+      <div class="card">
+        <p><strong>Name:</strong> ${esc(wsFix.name)}</p>
+        <p><strong>Last saved:</strong> ${esc(wsFix.last_saved)} · <strong>Memories:</strong> ${wsFix.memory_count}</p>
+        <p><strong>Destination:</strong> ${esc(dest)}</p>
+        <details><summary>Details</summary>
+          <p><strong>Workspace ID:</strong> ${esc(wsFix.id)}</p>
+          <p>Only new machine settings will be generated. Disposable indexes rebuild locally; device authentication is prompted later [Simulated]. No secrets are transferred and historical imports are not rerun.</p>
+        </details>
+      </div>
+      ${isLegacy ? `<div class="card warn"><p><strong>Legacy workspace (format 1) detected</strong></p><p>AIKB will preview and migrate the local copy to format 2 before enabling sync. No remote writes occur during migration.</p></div>` : ''}`;
+    footerRight = `<button id="next" onclick="go('assistants')">Continue →</button>`;
+  }
+
+  else if (state.screen === 'assistants') {
+    kicker = 'AIKB / ASSISTANTS';
+    title = 'Choose your assistants';
+    body = 'Select any coding or writing assistants you want AIKB to connect on this computer. None are preselected.';
+    content = `
+      <article role="group" aria-label="Assistants">
+        ${ASSISTANTS.map(a => `<button type="button" data-assistant="${esc(a)}" aria-pressed="${state.assistants.includes(a)}" onclick="toggleAssistant('${a}')">${esc(a)} <span class="choice-sub">[Simulated] Local assistant integration</span></button>`).join('')}
+      </article>
+      <div class="secondary-row">
+        <button type="button" id="toggle-import-later" aria-pressed="${state.importLater}" onclick="toggleImportLater()">Import memories later</button>
+      </div>`;
+    footerRight = `<button id="next" onclick="loadReviewPreview()">Continue →</button>`;
+  }
+
+  else if (state.screen === 'review') {
+    kicker = 'AIKB / REVIEW';
+    title = 'Review setup';
+    const pr = state.previewRes || {};
+    body = pr.display_message || 'Review your choices before creating files in the sandbox.';
+    const storageLabel = (state.flow === 'fresh' && state.storage === 0) || state.stayLocal
+      ? 'Only on this computer (separate backup recommended)'
+      : state.flow === 'attach' && state.sourceType !== 'remote'
+      ? (state.sourceType === 'folder' ? 'Existing folder (in place)' : 'Restored from backup archive')
+      : `${HOSTS[state.hostIdx]} (${state.forgejoHost}/${state.forgejoRepo}) [Simulated]`;
+    content = `
+      <div class="card">
+        <p><strong>Folder:</strong> ${esc((pr.data && pr.data.target_folder) || d.default_folder)}</p>
+        <p><strong>Assistants:</strong> ${esc(state.assistants.length ? state.assistants.join(', ') : 'None selected')}</p>
+        <p><strong>Storage:</strong> ${esc(storageLabel)}</p>
+        <p><strong>Backup status:</strong> Separate recovery copy recommended after setup</p>
+      </div>
+      ${(pr.proposed_changes && pr.proposed_changes.length) ? `<div class="card"><strong>Proposed changes</strong><ul class="list">${pr.proposed_changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></div>` : ''}
+      ${(pr.warnings && pr.warnings.length) ? `<div class="card warn"><strong>Warnings</strong><ul class="list">${pr.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
+      <details><summary>Technical details</summary>
+        <p>Approval is bound to preview ID <code>${esc(pr.preview_id || 'none')}</code>. Stale requests are rejected by Python.</p>
+      </details>`;
+    const canApply = pr.status === 'ok' && Boolean(pr.preview_id);
+    footerRight = `<button onclick="cancelSetup()">Cancel</button><button id="next" ${canApply ? '' : 'disabled'} onclick="confirmApply()">Confirm &amp; apply</button>`;
+  }
+
+  else if (state.screen === 'success') {
+    kicker = 'AIKB / COMPLETE';
+    title = 'You’re ready';
+    const ar = state.applyRes || {};
+    body = ar.display_message || 'Your AIKB workspace is ready in the isolated sandbox.';
+    content = `
+      <div class="card ok">
+        <p><strong>Workspace ID:</strong> ${esc((ar.data && ar.data.workspace_id) || wsFix.id)}</p>
+        <p><strong>Folder:</strong> ${esc((ar.data && ar.data.target_folder) || d.default_folder)}</p>
+        ${(ar.proposed_changes && ar.proposed_changes.length) ? `<ul class="list">${ar.proposed_changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : ''}
+      </div>
+      ${state.verifyRes ? `<div class="card"><strong>Verification:</strong> ${esc(state.verifyRes.display_message)}</div>` : ''}`;
+    footerRight = `<button onclick="runVerifyNow()">Verify</button><button id="next" onclick="restartFlow()">Done</button>`;
+  }
+
+  // ---------------- UPGRADE FLOW ----------------
+  else if (state.screen === 'upgrade_detect') {
+    const inst = (d.installations || []).find(i => !state.selectedInstall || i.path === state.selectedInstall) || (d.installations || [])[0] || {};
+    kicker = 'AIKB / UPDATE';
+    title = 'Update AIKB on this computer';
+    body = 'An existing local installation was detected. App updates and workspace format migrations are kept separate.';
+    content = `
+      <div class="card">
+        <p><strong>Path:</strong> ${esc(inst.path || d.default_folder)}</p>
+        <p><strong>Current:</strong> App ${esc(inst.app_version || vers.legacy)} · Workspace format ${inst.format_version || vers.legacy_format}</p>
+        <p><strong>Target:</strong> App ${esc(vers.target)} · Workspace format ${vers.target_format}</p>
+      </div>
+      <div class="secondary-row">
+        <button class="link-btn" onclick="correctWrongDetection()">This isn’t my installation</button>
+      </div>`;
+    footerRight = `<button onclick="cancelSetup()">Later</button><button id="next" onclick="openUpgradeReview()">Review changes</button>`;
+  }
+
+  else if (state.screen === 'upgrade_review') {
+    const pr = state.previewRes || {};
+    kicker = 'AIKB / UPDATE · REVIEW';
+    title = 'Review changes';
+    body = 'Inspect managed file updates, retained customizations, and preflight checks before creating a recovery copy.';
+    const pf = (pr.data && pr.data.preflight) || {};
+    content = `
+      <div class="card">
+        <strong>Preflight checks</strong>
+        <ul class="list">
+          <li>Free space for recovery backup: ${pf.free_space_ok === false ? 'FAILED (blocked)' : 'OK'}</li>
+          <li>Folder writable: ${pf.writable_ok === false ? 'FAILED' : 'OK'}</li>
+          <li>Concurrent sessions: ${pf.concurrent_session ? 'Active (blocked)' : 'None'}</li>
+          <li>Managed file local edits: ${pf.dirty_managed ? 'Detected (will preserve originals)' : 'Clean'}</li>
+        </ul>
+      </div>
+      <div class="card"><strong>Proposed changes</strong><ul class="list">${(pr.proposed_changes || []).map(c => `<li>${esc(c)}</li>`).join('')}</ul></div>
+      ${(pr.warnings && pr.warnings.length) ? `<div class="card warn" role="${pr.status === 'ok' ? 'status' : 'alert'}"><strong>Warnings</strong><ul class="list">${pr.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}`;
+    const ok = pr.status === 'ok';
+    footerRight = `<button onclick="cancelSetup()">Cancel</button><button id="next" ${ok ? '' : 'disabled'} onclick="go('upgrade_backup')">Create recovery copy →</button>`;
+  }
+
+  else if (state.screen === 'upgrade_backup') {
+    kicker = 'AIKB / UPDATE · BACKUP';
+    title = 'Create recovery copy';
+    body = 'Before touching any workspace file, AIKB snapshots your folder to a verified archive and tests migration on a disposable copy. No remote writes occur during migration.';
+    const backupPct = state.progressPct || 33;
+    content = `
+      <div class="progress" role="progressbar" aria-label="Update progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${backupPct}"><div style="width:${backupPct}%"></div></div>
+      <div class="card">
+        <p><strong>Backup vs Sync:</strong> A recovery copy is a standalone local archive so you can restore both files and prior compatibility if anything fails.</p>
+      </div>`;
+    footerRight = `<button onclick="cancelSetup()">Cancel</button><button id="next" onclick="runUpgradeApply(false)">Update AIKB →</button>`;
+  }
+
+  else if (state.screen === 'interrupted_recovery') {
+    kicker = 'AIKB / RECOVERY';
+    title = 'Update interrupted';
+    const ar = state.applyRes || {};
+    body = ar.display_message || 'The update stopped after the first managed file write. Choose Resume or Restore previous version.';
+    content = `
+      <div class="card warn" role="alert">
+        <p><strong>Recovery copy verified before migration</strong></p>
+        <p>Your original files, history, custom settings and hooks are safe in the pre-migration snapshot.</p>
+        ${(ar.warnings && ar.warnings.length) ? `<ul class="list">${ar.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
+      </div>
+      ${state.restoreRes ? `
+      <div class="card ok">
+        <p><strong>${esc(state.restoreRes.display_message)}</strong></p>
+        <p>Restored ${state.restoreRes.data.file_count} files in ${state.restoreRes.data.recovery_ms} ms · Byte-for-byte match: <strong>${state.restoreRes.data.bytes_identical ? 'YES' : 'NO'}</strong></p>
+      </div>` : ''}`;
+    footerRight = `<button onclick="runRestorePrevious()">Restore previous version</button><button id="next" onclick="runUpgradeApply(true)">Resume</button>`;
+  }
+
+  else if (state.screen === 'upgrade_verify') {
+    kicker = 'AIKB / UPDATE · VERIFY';
+    title = 'Verify your knowledge';
+    const vr = state.verifyRes || {};
+    const checks = (vr.data && vr.data.checks) || {};
+    body = vr.display_message || 'Verifying knowledge files, history decisions, custom settings and user-managed hooks.';
+    content = `
+      <div class="progress" role="progressbar" aria-label="Update progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><div style="width:100%"></div></div>
+      <div class="card ${vr.status === 'ok' ? 'ok' : 'warn'}">
+        <ul class="list">
+          ${Object.entries(checks).map(([k, v]) => `<li>${esc(k)}: ${v ? 'PASS' : 'FAIL'}</li>`).join('')}
+        </ul>
+      </div>`;
+    footerRight = `<button id="next" onclick="go('upgrade_complete')">Continue →</button>`;
+  }
+
+  else if (state.screen === 'upgrade_complete') {
+    const ar = state.applyRes || {};
+    kicker = 'AIKB / UPDATE COMPLETE';
+    title = 'Update complete';
+    body = ar.display_message || 'AIKB has been updated and verified.';
+    content = `
+      <div class="card ${ar.status === 'conflict' ? 'warn' : 'ok'}">
+        <ul class="list">${(ar.proposed_changes || []).map(c => `<li>${esc(c)}</li>`).join('')}</ul>
+      </div>
+      ${(ar.warnings && ar.warnings.length) ? `<div class="card warn"><ul class="list">${ar.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}`;
+    footerRight = `<button id="next" onclick="restartFlow()">Done</button>`;
+  }
+
+  const errBanner = state.errorMsg ? `<div class="card err" role="alert" aria-live="assertive" tabindex="-1"><p>${esc(state.errorMsg)}</p></div>` : '';
+
+  el.innerHTML = `
+    <b class="kicker">${kicker}</b>
+    <h1 tabindex="-1">${esc(title)}</h1>
+    <p>${esc(body)}</p>
+    ${errBanner}
+    ${content}
+    <footer>
+      <div class="footer-actions">${footerLeft}${footerMid}</div>
+      <div class="footer-actions">${footerRight}</div>
+    </footer>`;
+}
+
+// ---------------- Event Handlers ----------------
+window.startFresh = function() {
+  state.flow = 'fresh';
+  state.storage = 0;
+  state.stayLocal = false;
+  go('guidance');
+};
+
+window.startAttach = function() {
+  state.flow = 'attach';
+  state.stayLocal = false;
+  if (state.caseId === 'folder') state.sourceType = 'folder';
+  else if (state.caseId === 'backup') state.sourceType = 'backup';
+  else state.sourceType = 'remote';
+  go('guidance');
+};
+
+window.findExistingInstall = function() {
+  state.flow = 'attach';
+  state.sourceType = 'folder';
+  loadAttachConfirm();
+};
+
+window.pickInstall = function(idx) {
+  const inst = (state.inspectData.installations || [])[idx];
+  if (inst) {
+    state.selectedInstall = inst.path;
+    renderAndFocus(`button[data-install-idx="${idx}"]`);
+  }
+};
+
+window.confirmInstallSelection = function() {
+  const inst = (state.inspectData.installations || []).find(i => i.path === state.selectedInstall);
+  if (!inst) return;
+  const targetFmt = state.inspectData.versions.target_format;
+  if (inst.format_version < targetFmt) {
+    state.flow = 'upgrade';
+    state.guidance = inst.guidance_level ?? 0;
+    go('upgrade_detect');
+  } else if (inst.format_version === targetFmt) {
+    go('current');
+  } else {
+    go('future_readonly');
+  }
+};
+
+window.pickGuidance = function(i) {
+  state.guidance = i;
+  render();
+  const btns = el.querySelectorAll('article button');
+  if (btns[i]) btns[i].focus();
+};
+
+window.skipGuidance = function() {
+  state.guidance = 0;
+  afterGuidance();
+};
+
+window.afterGuidance = function() {
+  if (state.flow === 'fresh') go('storage');
+  else go('source_pick');
+};
+
+window.pickStorage = function(i) {
+  state.storage = i;
+  state.stayLocal = (i === 0);
+  render();
+  const btns = el.querySelectorAll('article button');
+  if (btns[i]) btns[i].focus();
+};
+
+window.afterStorage = function() {
+  if (state.storage === 1) go('provider');
+  else go('assistants');
+};
+
+window.pickSourceType = function(t) {
+  state.sourceType = t;
+  renderAndFocus(`button[data-source="${t}"]`);
+};
+
+window.toggleNoRemoteHelp = function() {
+  state.showNoRemoteHelp = !state.showNoRemoteHelp;
+  renderAndFocus('#toggle-no-remote-help');
+};
+
+window.afterSourcePick = function() {
+  if (state.sourceType === 'remote') go('provider');
+  else loadAttachConfirm();
+};
+
+window.pickHost = function(i) {
+  state.hostIdx = i;
+  state.previewRes = null;
+  render();
+  const btns = el.querySelectorAll('article button');
+  if (btns[i]) btns[i].focus();
+};
+
+window.checkProviderAndContinue = async function() {
+  try {
+    state.stayLocal = false;
+    const res = await apiCall('preview', state.caseId, buildChoices({
+      storage: 'remote',
+      source_type: 'remote'
+    }));
+    state.previewRes = res;
+    if (res.status === 'blocked') {
+      renderAndFocus('[role="alert"]');
+      return;
+    }
+    if (state.flow === 'attach') go('confirm_kb');
+    else go('assistants');
+  } catch (e) {
+    state.errorMsg = e.message || String(e);
+    renderAndFocus('[role="alert"]');
+  }
+};
+
+window.chooseStayLocal = function() {
+  state.stayLocal = true;
+  state.storage = 0;
+  state.previewRes = null;
+  go('assistants');
+};
+
+async function loadAttachConfirm() {
+  try {
+    const res = await apiCall('preview', state.caseId, buildChoices());
+    state.previewRes = res;
+    go('confirm_kb');
+  } catch (e) {
+    state.errorMsg = e.message || String(e);
+    render();
+  }
+}
+
+window.toggleAssistant = function(name) {
+  const idx = state.assistants.indexOf(name);
+  if (idx >= 0) state.assistants.splice(idx, 1);
+  else state.assistants.push(name);
+  renderAndFocus(`button[data-assistant="${name}"]`);
+};
+
+window.toggleImportLater = function() {
+  state.importLater = !state.importLater;
+  renderAndFocus('#toggle-import-later');
+};
+
+window.loadReviewPreview = async function() {
+  try {
+    const res = await apiCall('preview', state.caseId, buildChoices());
+    state.previewRes = res;
+    go('review');
+  } catch (e) {
+    state.errorMsg = e.message || String(e);
+    render();
+  }
+};
+
+window.confirmApply = async function() {
+  try {
+    const pid = state.previewRes ? state.previewRes.preview_id : null;
+    const res = await apiCall('apply', state.caseId, buildChoices(), pid);
+    state.applyRes = res;
+    if (res.status === 'error' || res.status === 'blocked') {
+      state.errorMsg = res.display_message;
+      render();
+      return;
+    }
+    go('success');
+  } catch (e) {
+    state.errorMsg = e.message || String(e);
+    render();
+  }
+};
+
+window.cancelSetup = function() {
+  state.previewRes = null;
+  state.history = [];
+  go('welcome', false);
+};
+
+window.correctWrongDetection = function() {
+  state.selectedInstall = null;
+  state.flow = 'fresh';
+  state.history = [];
+  go('welcome', false);
+};
+
+window.openUpgradeReview = async function() {
+  try {
+    state.flow = 'upgrade';
+    const res = await apiCall('preview', state.caseId, buildChoices({ flow: 'upgrade' }));
+    state.previewRes = res;
+    go('upgrade_review');
+  } catch (e) {
+    state.errorMsg = e.message || String(e);
+    render();
+  }
+};
+
+window.runUpgradeApply = async function(resume) {
+  try {
+    state.flow = 'upgrade';
+    state.progressPct = 66;
+    render();
+    const choices = buildChoices({ flow: 'upgrade', resume: Boolean(resume) });
+    const prev = await apiCall('preview', state.caseId, choices);
+    state.previewRes = prev;
+    if (prev.status !== 'ok') {
+      state.errorMsg = prev.display_message;
+      render();
+      return;
+    }
+    const res = await apiCall('apply', state.caseId, choices, prev.preview_id);
+    state.applyRes = res;
+    if (res.status === 'interrupted') {
+      go('interrupted_recovery');
+      return;
+    }
+    if (res.status === 'error' || res.status === 'blocked') {
+      state.errorMsg = res.display_message;
+      render();
+      return;
+    }
+    state.verifyRes = await apiCall('verify', state.caseId, choices);
+    go('upgrade_verify');
+  } catch (e) {
+    state.errorMsg = e.message || String(e);
+    render();
+  }
+};
+
+window.runRestorePrevious = async function() {
+  try {
+    const choices = buildChoices({ flow: 'restore' });
+    const prev = await apiCall('preview', state.caseId, choices);
+    if (prev.status !== 'ok') {
+      state.errorMsg = prev.display_message;
+      render();
+      return;
+    }
+    const res = await apiCall('restore', state.caseId, choices, prev.preview_id);
+    state.restoreRes = res;
+    render();
+  } catch (e) {
+    state.errorMsg = e.message || String(e);
+    render();
+  }
+};
+
+window.runVerifyNow = async function() {
+  try {
+    state.verifyRes = await apiCall('verify', state.caseId, buildChoices());
+    render();
+  } catch (e) {
+    state.errorMsg = e.message || String(e);
+    render();
+  }
+};
+
+window.restartFlow = async function() {
+  state.history = [];
+  state.previewRes = null;
+  state.applyRes = null;
+  state.verifyRes = null;
+  state.restoreRes = null;
+  await initCase(state.caseId);
+};
+
+async function initCase(caseId) {
+  state.caseId = caseId;
+  state.history = [];
+  state.selectedInstall = null;
+  state.previewRes = null;
+  state.applyRes = null;
+  state.verifyRes = null;
+  state.restoreRes = null;
+  const res = await apiCall('inspect', caseId, {});
+  state.inspectData = res.data || {};
+  if (state.inspectData.provider_fixture) {
+    state.forgejoHost = state.inspectData.provider_fixture.host;
+    state.forgejoRepo = state.inspectData.provider_fixture.repo;
+  }
+  const inst0 = (state.inspectData.installations || [])[0];
+  if (inst0 && typeof inst0.guidance_level === 'number') {
+    state.guidance = inst0.guidance_level;
+  }
+  const route = state.inspectData.route || 'welcome';
+  if (route === 'upgrade_detect') state.flow = 'upgrade';
+  go(route, false);
+}
+
+// Keyboard shortcuts: Escape triggers Back (except inside native select menus)
+document.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented) return;
+  if (e.target && e.target.tagName === 'SELECT') return;
+  if (e.key === 'Escape' && state.history.length > 0) {
+    goBack();
+  }
+});
+
+// Expose deterministic test/screenshot hook
+window.__aikb = {
+  state,
+  initCase,
+  go,
+  startFresh: () => window.startFresh(),
+  startAttach: () => window.startAttach(),
+  pickGuidance: (i) => window.pickGuidance(i),
+  afterGuidance: () => window.afterGuidance(),
+  pickStorage: (i) => window.pickStorage(i),
+  afterStorage: () => window.afterStorage(),
+  pickHost: (i) => window.pickHost(i),
+  checkProviderAndContinue: () => window.checkProviderAndContinue(),
+  loadReviewPreview: () => window.loadReviewPreview(),
+  confirmApply: () => window.confirmApply(),
+  openUpgradeReview: () => window.openUpgradeReview(),
+  runUpgradeApply: (r) => window.runUpgradeApply(r),
+  runRestorePrevious: () => window.runRestorePrevious(),
+  getScreen: () => state.screen,
+  getTitle: () => (el.querySelector('h1') ? el.querySelector('h1').textContent : '')
+};
+
+async function boot() {
+  try {
+    state.runtime = await apiCall('get_runtime_info');
+    const hdr = document.getElementById('hdr-meta');
+    if (hdr && state.runtime && state.runtime.engine) {
+      hdr.textContent = `Setup · Offline · ${state.runtime.engine.os} (${state.runtime.engine.gui}) · Case: ${state.runtime.initial_case}`;
+    }
+    await initCase(state.runtime.initial_case || 'fresh');
+    window.__aikbReady = true;
+  } catch (e) {
+    state.errorMsg = e.message || String(e);
+    go('welcome', false);
+  }
+}
+
+window.addEventListener('pywebviewready', boot);
+if (window.pywebview && window.pywebview.api) {
+  boot();
+}
+</script>
+</body>
+</html>

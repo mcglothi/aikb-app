@@ -1,0 +1,201 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "source",
+    "scope",
+    "claim",
+    "evidence",
+    "sensitivity"
+  ],
+  "properties": {
+    "format": {
+      "const": "aikb.memory/1"
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "adapter",
+        "version",
+        "item",
+        "part",
+        "origin"
+      ],
+      "properties": {
+        "adapter": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$"
+        },
+        "version": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$"
+        },
+        "item": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$"
+        },
+        "part": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 128,
+              "pattern": "^[a-z0-9][a-z0-9._-]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "domain",
+        "project"
+      ],
+      "properties": {
+        "domain": {
+          "enum": [
+            "personal",
+            "work"
+          ]
+        },
+        "project": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 128,
+              "pattern": "^[a-z0-9][a-z0-9._-]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "claim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "subject",
+        "predicate",
+        "value",
+        "valid_from",
+        "valid_to"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "fact",
+            "preference",
+            "decision",
+            "constraint",
+            "goal",
+            "observation"
+          ]
+        },
+        "subject": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$"
+        },
+        "predicate": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$"
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "\\S"
+        },
+        "valid_from": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "format": "date"
+        },
+        "valid_to": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "format": "date"
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "speaker",
+        "basis",
+        "observed_at",
+        "locator",
+        "rationale"
+      ],
+      "properties": {
+        "speaker": {
+          "enum": [
+            "user",
+            "assistant",
+            "third-party",
+            "unknown"
+          ]
+        },
+        "basis": {
+          "enum": [
+            "explicit",
+            "inferred"
+          ]
+        },
+        "observed_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "locator": {
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "\\S"
+        },
+        "rationale": {
+          "type": "string",
+          "maxLength": 512,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "sensitivity": {
+      "enum": [
+        "standard",
+        "restricted"
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}
