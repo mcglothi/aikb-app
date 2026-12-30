@@ -31,11 +31,12 @@ import json
 import os
 import re
 import sys
+from threading import Thread
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from aikb_app.m1.screening import ALLOWED_DOMAINS
-from aikb_app import agent_messages, first_steps, inbox, legacy_markdown, meld, memory_store, note_dates, semantic
+from aikb_app import agent_messages, first_steps, inbox, legacy_markdown, meld, memory_store, note_dates, note_memories, platform_dirs, semantic
 from aikb_app.m1.service import AikbM1Service
 
 # Since 2026-07-28 every request names its version and there is no handshake. Older clients open with `initialize`.
@@ -234,6 +235,8 @@ def _format_matches(
             elif detail == "full":
                 line += " | " + value
             lines.append(line)
+            if m.get("from"):
+                lines.append(f"    from: {m['from']}")
             continue
         corrected_tag = " [user-corrected]" if m.get("user_corrected") else ""
         loc = f"{m['target_file']} § {m['section']}{m.get('changed', '')}"
@@ -267,7 +270,7 @@ class AikbM1McpAdapter:
         self.bound_assistant = validate_assistant_id(bound_assistant)
         self.workspace_dir = Path(workspace_dir).expanduser().resolve()
         self.staging_dir = Path(staging_dir).expanduser().resolve()
-        self.service = AikbM1Service(self.workspace_dir, self.staging_dir)
+        self.service = AikbM1Service(self.workspace_dir, self.staging_dir, create=False)
         semantic.warm()
         self.guard = GrantPolicyGuard(self.workspace_dir, self.bound_assistant)
 
@@ -346,16 +349,23 @@ class AikbM1McpAdapter:
         domain: str = "personal",
         predicate: str = "assistant.preference",
         topic: str = "",
+        source: dict | None = None,
     ) -> tuple[str, bool]:
         """Suggest a memory for auto-save or review.
 
         Requires a `read-write` grant for the target domain/project and active capture.
         Never commits directly to canonical Markdown and fails closed on secrets/injections.
         """
+        records = memory_store.is_format3(self.workspace_dir)
+        if not self.workspace_dir.is_dir():
+            try:
+                platform_dirs.require_save(self.workspace_dir)
+            except platform_dirs.MissingWorkspace as exc:
+                return str(exc), True
         try:
             text = _clean_text(summary, "summary", max_length=1000, required=True)
             dom = _clean_text(domain, "domain", max_length=32, required=True).lower()
-            if not memory_store.is_format3(self.workspace_dir) and dom not in ALLOWED_DOMAINS:
+            if not records and dom not in ALLOWED_DOMAINS:
                 raise ValueError(f"domain must be one of {sorted(ALLOWED_DOMAINS)}.")
             proj_raw = _clean_text(project, "project", max_length=128, required=False)
             proj = None if (not proj_raw or proj_raw.lower() == "general") else proj_raw
@@ -366,9 +376,11 @@ class AikbM1McpAdapter:
         except ValueError as exc:
             return f"Refused: {exc}", True
 
-        if memory_store.is_format3(self.workspace_dir):
+        if records:
             scope = dom + ("/" + proj if proj else "")
-            return inbox.propose(self.service, self.bound_assistant, scope, text, topic)
+            return inbox.propose(self.service, self.bound_assistant, scope, text, topic, source=source)
+        if source is not None:
+            return "Not accepted: that note or section is unavailable.", True
         ok, reason, _ = self.guard.check_write(domain=dom, project=proj)
         if not ok:
             return f"Refused: {reason}", True
@@ -475,6 +487,7 @@ def register_fastmcp_tools(mcp: Any, adapter: AikbM1McpAdapter) -> None:
         domain: str = "personal",
         predicate: str = "assistant.preference",
         topic: str = "",
+        source: dict | None = None,
     ) -> str:
         """Suggest a memory for auto-save or review. Topic names the subject as a person would label it, such as home address (one to six words, no private values)."""
         text, _ = adapter.aikb_remember(
@@ -484,6 +497,7 @@ def register_fastmcp_tools(mcp: Any, adapter: AikbM1McpAdapter) -> None:
             domain=domain,
             predicate=predicate,
             topic=topic,
+            source=source,
         )
         return text
 
@@ -550,6 +564,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "domain": {"type": "string", "enum": ["personal", "work"], "default": "personal"},
                 "predicate": {"type": "string", "default": "assistant.preference"},
                 "topic": {"type": "string", "maxLength": 60, "description": "Optional subject label as a person would name it, such as home address. One to six words. No private values."},
+                "source": {"type": "object", "description": "The note this memory came from.", "properties": {"note": {"type": "string", "description": "Note path from search."}, "section": {"type": "string", "description": "Section from search, if used."}}, "required": ["note"], "additionalProperties": False},
             },
             "required": ["summary"],
             "additionalProperties": False,
@@ -582,18 +597,21 @@ TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 _ALLOWED_ARGS: dict[str, set[str]] = {
-    spec["name"]: set(spec["inputSchema"]["properties"].keys()) for spec in TOOL_SPECS + agent_messages.TOOLS + meld.TOOLS
+    spec["name"]: set(spec["inputSchema"]["properties"].keys()) for spec in TOOL_SPECS + agent_messages.TOOLS + meld.TOOLS + note_memories.TOOLS
 }
 
 
 class StdioMcpServer:
     """Zero-dependency JSON-RPC 2.0 MCP server over stdio (newline or Content-Length framed)."""
 
-    def __init__(self, adapter: AikbM1McpAdapter) -> None:
+    def __init__(self, adapter: AikbM1McpAdapter, *, tools_listed=None) -> None:
         self.adapter = adapter
         self.meld_session = meld.Session(adapter.service, adapter.bound_assistant)
         self._initialized = False
         self._batches = False
+        self._tools_listed = tools_listed
+        self._listed = False
+        self._list_worker = None
 
     def _instructions(self) -> str:
         return (
@@ -691,7 +709,8 @@ class StdioMcpServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_SPECS + agent_messages.tools(self.adapter.service, self.adapter.bound_assistant) + meld.tools(self.adapter.service, self.adapter.bound_assistant)}}
+            self._listed = self._tools_listed is not None
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_SPECS + agent_messages.tools(self.adapter.service, self.adapter.bound_assistant) + meld.tools(self.adapter.service, self.adapter.bound_assistant) + (note_memories.TOOLS if memory_store.is_format3(self.adapter.workspace_dir) else [])}}
 
         if method == "tools/call":
             if not isinstance(params, dict) or not isinstance(params.get("name"), str):
@@ -782,6 +801,8 @@ class StdioMcpServer:
                 text, is_err = agent_messages.Mailbox(self.adapter.service, self.adapter.bound_assistant).call(tool_name, raw_args)
             elif tool_name in meld.NAMES:
                 text, is_err = self.meld_session.call(tool_name, raw_args)
+            elif tool_name in note_memories.NAMES:
+                text, is_err = note_memories.call(self.adapter.service, self.adapter.bound_assistant, tool_name, raw_args)
             elif tool_name == "aikb_access_status":
                 text, is_err = self.adapter.aikb_access_status()
             else:
@@ -882,6 +903,21 @@ class StdioMcpServer:
             response = self.handle_message(msg)
             if response is not None:
                 self._write_response(stdout, response, framed=framed)
+            if self._listed:
+                callback, self._tools_listed = self._tools_listed, None
+                self._listed = False
+                try:
+                    worker = Thread(target=self._after_list, args=(callback,), daemon=True)
+                    worker.start()
+                    self._list_worker = worker
+                except Exception:
+                    pass
+
+    def _after_list(self, callback):
+        try:
+            callback(self.adapter.bound_assistant)
+        except Exception:
+            pass
 
     @staticmethod
     def _write_response(stdout: BinaryIO, response: Any, *, framed: bool) -> None:
@@ -916,7 +952,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, tools_listed=None) -> int:
     args = parse_args(argv)
     if not args.workspace or not args.staging or not args.assistant:
         sys.stderr.write(
@@ -930,15 +966,17 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.staging),
             args.assistant,
         )
-    except ValueError as exc:
+    except (ValueError, platform_dirs.MissingWorkspace) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 2
-    server = StdioMcpServer(adapter)
+    server = StdioMcpServer(adapter, tools_listed=tools_listed)
     adapter.service.note_warmup = legacy_markdown.NoteWarmup(adapter.service, adapter.bound_assistant)
     try:
         return server.serve(sys.stdin.buffer, sys.stdout.buffer)
     finally:
         adapter.service.note_warmup.close()
+        if server._list_worker is not None:
+            server._list_worker.join(.05)
 
 
 if __name__ == "__main__":

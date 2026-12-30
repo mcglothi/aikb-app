@@ -8,11 +8,12 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
 
-from aikb_app import archive, harnesses, inbox, memory_store
+from aikb_app import archive, harnesses, inbox, memory_store, note_memories
 from aikb_app.app import Aikb2JsBridge
 from aikb_app.backend import Aikb2PreviewBackend
 from aikb_app.m1.service import AikbM1Service
@@ -22,36 +23,87 @@ UI = APP / "aikb_app" / "ui"
 BRIDGE = """
 <script>
 window.pywebview = {api: new Proxy({}, {
-  get: (_, method) => async (...args) => {
+  get: (overrides, method) => overrides[method] || (async (...args) => {
     const response = await fetch("/api", {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({method, args})
     });
     if (!response.ok) throw new Error("Demo bridge error");
     return response.json();
-  }
+  })
 })};
 window.addEventListener("load", () => window.dispatchEvent(new Event("pywebviewready")));
 </script>
 """
 METHODS = {
+    "folder_show", "folder_prepare", "folder_run", "folder_cancel", "folder_close",
     "messages_mark", "messages_archive_many", "messages_delete_many",
     "messages_summary", "messages_overview", "messages_list", "messages_send", "messages_read", "messages_archive", "messages_unarchive",
     "history_switch", "history_overview", "history_read", "history_search", "history_delete", "history_delete_all",
     "assistant_mailboxes", "set_assistant_mailbox", "meld_overview", "meld_delete", "set_assistant_meld", "meld_live_sessions", "set_assistant_live",
+    "restart_hints", "restart_dismiss", "harness_permission",
     "harness_places", "harness_list", "harness_preview", "harness_connect", "harness_disconnect", "harness_check", "harness_line", "told_apps", "told_look", "told_save", "harness_other", "harness_remove_old",
     "guides_look", "guides_change", "guides_put_back",
     "get_overview", "set_preferences", "set_assistant_access", "disconnect_assistant",
-    "set_capture_paused", "record_overview", "record_history", "record_screen",
+    "set_capture_paused", "record_overview", "record_history", "record_confirm_source", "record_screen",
     "record_add", "record_replace", "record_choices", "record_settle", "record_delete", "record_preview_undo", "record_undo",
     "record_retry", "record_discard", "record_inbox_decide", "record_new", "record_seen", "set_assistant_auto_save", "mcp_test_call",
-    "record_select_memories", "record_delete_many", "record_move_many", "record_inbox_decide_many",
+    "record_select_memories", "record_delete_many", "record_move_many", "record_edit_labels", "scope_add", "scope_rename", "scope_remove", "record_inbox_decide_many",
     "note_list", "note_read", "note_show_file",
-    "updates_look", "files_changed", "search_model_choice", "file_keep", "file_put_back", "memory_show_file", "updates_due", "set_app_setting", "updates_open", "feedback_open", "export_run", "export_show", "backup_create", "backup_check", "backup_restore_prepare", "backup_restore_run",
+    "note_memory_queue", "note_keep_documents", "note_memory_group", "note_memory_decide",
+    "updates_look", "files_changed", "search_model_choice", "file_keep", "file_put_back", "memory_show_file", "updates_due", "set_app_setting", "set_window_preference", "updates_open", "feedback_open", "export_run", "export_show", "backup_create", "backup_check", "backup_restore_prepare", "backup_restore_run",
+    "updates_install", "updates_install_state", "updates_install_cancel", "updates_install_restart",
     "backup_restore_cancel", "sync_committed", "convert_preview", "convert_run", "convert_cancel", "open_finished_folder",
     "verify_remote_url", "evaluate_git_push_safety", "preview_migration", "apply_migration",
     "restore_migration_recovery", "preview_support_bundle", "export_support_bundle",
 }
+
+
+class DemoUpdates:
+    """Updater replies with no access to GitHub, the downloader, or the helper."""
+
+    methods = {name for name in METHODS if name.startswith("updates_")}
+    version = "9.0.0"
+
+    def __init__(self, *, can_install=False, newer=False, result=None, advance=False):
+        self.can_install = can_install
+        self.newer = newer
+        self.result = result
+        self.advance = advance
+        self.job = {}
+        self.restart_error = None
+        self.restarted = Event()
+        self.calls = []
+
+    def answer(self, method):
+        self.calls.append(method)
+        if method == "updates_due":
+            return (dict(status="new", version=self.version, can_install=self.can_install)
+                    if self.newer else dict(status="off", can_install=self.can_install))
+        if method == "updates_look":
+            how = ("AIKB can download it, close, and open again by itself." if self.can_install
+                   else "Download it and install it over this one.")
+            return dict(status="new", version=self.version, can_install=self.can_install,
+                        message=f"AIKB {self.version} is out. {how} Your AIKB folder stays as it is.")
+        if method == "updates_install":
+            self.job = dict(step="download", done=34_000_000, total=120_000_000)
+        if method == "updates_install_state":
+            state = self.job.copy() if self.job else dict(step=None, result=self.result)
+            if self.advance and state["step"] == "download":
+                if state["done"] < 120_000_000:
+                    self.job["done"] = min(state["done"] + 22_000_000, 120_000_000)
+                else:
+                    self.job = dict(step="check")
+            elif self.advance and state["step"] == "check":
+                self.job = dict(step="ready")
+            return state
+        if method == "updates_install_cancel":
+            self.job = dict(step="cancelled", message="The update was cancelled.")
+        if method == "updates_install_restart":
+            self.restarted.set()
+            if self.restart_error:
+                return dict(status="error", message=self.restart_error)
+        return dict(status="ok")
 
 
 def populate(root):
@@ -158,6 +210,22 @@ def populate_inbox_and_grants(backend):
     inbox.propose(backend.m1, "claude-code", "personal", "Always book aisle seats on morning flights.")
 
 
+def populate_note_memories(backend):
+    path = "work/release-notes.md"
+    (backend.workspace_dir / path).write_text(
+        "# Release routine\nRun the smoke suite before each release.\n"
+        "Review token rotation once a quarter.\n", encoding="utf-8")
+    service = backend.m1
+    note_memories.enqueue(service, [path])
+    request = note_memories._state(memory_store._store(backend.workspace_dir))["request"]
+    note = note_memories.next_note(service, "codex", request)
+    section = note["sections"][0]["section"]
+    note_memories.submit(service, "codex", note["id"], [
+        dict(text="Run the smoke suite before each release.", topic="release checks", section=section),
+        dict(text="Review token rotation once a quarter.", topic="rotation schedule", section=section),
+    ])
+
+
 def attach_demo_home(backend, temp):
     """Harness settings in a throwaway home, never the real ones."""
     home = temp / "home"
@@ -170,6 +238,8 @@ def attach_demo_home(backend, temp):
 
 
 def serve(bridge, port, *, format3=True):
+    updates = DemoUpdates(can_install=True, newer=True, advance=True)
+    updates.restart_error = "The demo does not restart AIKB."
     static_files = {
         "/record_owner.js": ("record_owner.js", "text/javascript; charset=utf-8"),
         "/backup_window.js": ("backup_window.js", "text/javascript; charset=utf-8"),
@@ -213,6 +283,8 @@ def serve(bridge, port, *, format3=True):
                 method = request["method"]
                 if method == "search_model_status":
                     result = {"status": "unavailable", "message": "Search model disabled in the demo."}
+                elif method in updates.methods:
+                    result = updates.answer(method)
                 elif method in METHODS:
                     result = getattr(bridge, method)(*request["args"])
                 else:
@@ -249,6 +321,7 @@ def main():
         backend = Aikb2PreviewBackend(root, temp / "staging", temp / "state")
         if not args.old:
             populate_inbox_and_grants(backend)
+            populate_note_memories(backend)
         attach_demo_home(backend, temp)
         attach_demo_backup_dialogs(backend, temp)
         serve(Aikb2JsBridge(backend), args.port, format3=not args.old)

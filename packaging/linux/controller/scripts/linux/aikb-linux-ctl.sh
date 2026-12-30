@@ -721,6 +721,7 @@ if cmd == "update":
         fail("update", f"Could not create recovery copy: {describe(exc)}")
     prev_ok, prev_errors, prev_manifest = verify_dir_against_manifest(previous_dir)
     if not prev_ok:
+        shutil.rmtree(previous_dir, ignore_errors=True)  # it would block a repair and every later update
         shutil.rmtree(staging, ignore_errors=True)
         journal_file.unlink()
         fail("update", "Recovery copy verification failed", errors=prev_errors[:20])

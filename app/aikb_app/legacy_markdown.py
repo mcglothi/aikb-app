@@ -7,16 +7,20 @@ Receipt-managed files use a reserved directory in migrated workspaces so a
 from __future__ import annotations
 
 import hashlib
+import json
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import threading
+import unicodedata
 import time
+from functools import lru_cache
 from itertools import chain, islice
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from aikb_app import note_cache, note_dates, ranking
+from aikb_app import note_cache, note_dates, ranking, scope_names
 from aikb_app.m1 import screening
 from aikb_app.m1.screening import ALLOWED_DOMAINS
 
@@ -76,6 +80,7 @@ def available_domains(root: Path, meta: dict[str, Any]) -> list[str]:
         for directory in root.iterdir():
             if directory.is_dir() and _eligible_dir(directory) and SCOPE_NAME.fullmatch(directory.name):
                 domains.add(directory.name)
+        domains |= scope_names.own(root)
     return sorted(domains)
 
 
@@ -83,6 +88,30 @@ def managed_target(domain: str, project: str | None) -> str:
     if project:
         return f"{domain}/{MANAGED_DIR}/projects/{project}.md"
     return f"{domain}/{MANAGED_DIR}/memories.md"
+
+
+@lru_cache(maxsize=2048)
+def _folder_names(folder: Path, details: tuple[int, ...]) -> frozenset[str]:
+    return _names(folder)
+
+
+def _names(folder: Path) -> frozenset[str]:
+    return frozenset(unicodedata.normalize("NFC", name) for name in os.listdir(folder))
+
+
+def _exact_name(folder: Path, name: str) -> bool:
+    """Whether the folder has this name in just these capitals.
+
+    This decides access, so names are only kept where the time of the last change can't be set by a program,
+    and never for a folder that changed so recently that another change could carry the same time.
+    """
+    try:
+        info = folder.stat()
+        kept = note_cache.DETAILS_TELL and 0 <= info.st_ctime_ns < time.time_ns() - note_cache.SETTLE_NS
+        names = _folder_names(folder, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)) if kept else _names(folder)
+        return unicodedata.normalize("NFC", name) in names
+    except OSError:
+        return False
 
 
 def _files(root: Path, domain: str) -> Iterator[tuple[Path, tuple[int, ...]]]:
@@ -93,24 +122,43 @@ def _files(root: Path, domain: str) -> Iterator[tuple[Path, tuple[int, ...]]]:
                 yield file, found
         return
     directory = root / domain
-    if not directory.is_dir():
+    # The name has to match exactly: where "recipes" also opens "Recipes", access to one is not access to the other.
+    if not directory.is_dir() or not _exact_name(root, domain):
         return
     for file, found in note_cache.walk(root, directory, safe_path, lambda name: not name.startswith((".", "_")) and name not in SKIP_DIRS):
         if not file.name.startswith(".") and file.suffix.lower() == ".md":
             yield file, found
 
 
-def is_legacy_note(root: Path, path: Path, domains: set[str]) -> bool:
+def is_legacy_note(root: Path, path: Path, domains: set[str], folders: dict[tuple[str, ...], bool] | None = None) -> bool:
+    """With `folders`, each folder is checked once for as long as the caller keeps that dict: one pass over
+    many notes, as `note_cache.walk` does it. The file itself is always checked."""
     try:
         parts = path.relative_to(root).parts
     except ValueError:
         return False
-    if not parts or path.suffix.lower() != ".md" or not safe_path(root, path):
+    if not parts or path.suffix.lower() != ".md":
+        return False
+    if folders is not None:
+        above = parts[:-1]  # as text: on Windows two paths that differ only in capitals are equal
+        if above not in folders:
+            folders[above] = safe_path(root, path.parent) and all(
+                _exact_name(root.joinpath(*above[:i]), part) and _eligible_dir(root.joinpath(*above[:i + 1]))
+                for i, part in enumerate(above))
+        try:
+            if not folders[above] or _is_link(path):
+                return False
+        except (OSError, ValueError):
+            return False
+        return not path.name.startswith(".") and (
+            ROOT_SCOPE in domains if len(parts) == 1 else parts[0] in domains and parts[0] != ROOT_SCOPE)
+    if not safe_path(root, path):
         return False
     if len(parts) == 1:
         return ROOT_SCOPE in domains and not path.name.startswith(".")
     return (
         parts[0] in domains
+        and all(_exact_name(root.joinpath(*parts[:i]), part) for i, part in enumerate(parts[:-1]))
         and parts[0] != ROOT_SCOPE
         and all(_eligible_dir(root / Path(*parts[:i])) for i in range(1, len(parts)))
         and not path.name.startswith(".")
@@ -126,28 +174,46 @@ def _project(relative: Path, domain: str) -> str | None:
     return None
 
 
-def _sections(file: Path) -> Iterator[tuple[str, str, bool]]:
-    """Heading and text of each section, and whether it is the text before the first heading."""
-    if file.stat().st_size > MAX_FILE_BYTES:
-        return
-    text = file.read_text(encoding="utf-8", errors="replace")
-    if re.match(r"# AIKB (?:Personal|Work)(?: Memories| · .+)\n\nWorkspace: `[^`]+`\n", text):
-        return  # Managed documents from earlier 2.0 prototypes also use receipt replay.
-    heading, leading = file.stem, True
-    lines: list[str] = []
-    for line in text.splitlines():
-        # 2.0 claim lines must only be visible through receipt replay.
-        if "<!-- aikb:claim=" in line:
-            continue
-        match = re.match(r"^#{1,6}\s+(.+)$", line)
+def _section_rows(file: Path, text: str):
+    """Keep empty headings and count each occurrence within its full heading path."""
+    heading, leading, locator = file.stem, True, "[1]"
+    stack, counts, lines = [], {}, []
+    for line in text.splitlines(keepends=True):
+        match = re.match(r"^(#{1,6})[^\S\n]+(.+)$", line.rstrip("\n"))
         if match:
-            if lines:
-                yield heading, "\n".join(lines).strip(), leading
-            heading, lines, leading = match.group(1).strip(), [], False
+            if lines or not leading:
+                yield heading, "".join(lines), leading, locator
+            level, heading = len(match[1]), match[2].strip()
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, heading))
+            path = tuple(title for _, title in stack)
+            counts[path] = counts.get(path, 0) + 1
+            locator = json.dumps([*path, counts[path]], ensure_ascii=False, separators=(",", ":"))
+            lines, leading = [], False
         else:
             lines.append(line)
-    if lines:
-        yield heading, "\n".join(lines).strip(), leading
+    if lines or not leading:
+        yield heading, "".join(lines), leading, locator
+
+
+def _sections(file: Path) -> Iterator[tuple[str, str, bool]]:
+    """Heading and text as shown in Notes."""
+    if file.stat().st_size > MAX_FILE_BYTES:
+        return
+    text = file.read_text(encoding="utf-8-sig", errors="replace")
+    if re.match(r"# AIKB (?:Personal|Work)(?: Memories| · .+)\n\nWorkspace: `[^`]+`\n", text):
+        return
+    for heading, body, leading, _ in _section_rows(file, text):
+        yield heading, _section_body(body), leading
+
+
+def _section_body(body):
+    return "\n".join(line for line in body.splitlines() if "<!-- aikb:claim=" not in line).strip()
+
+
+def _digest(raw):
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _visible(place: str, content: str, leading: bool, blocked: Callable[[str], bool]) -> str:
@@ -199,17 +265,32 @@ _notes: tuple[Any, note_cache.Reader] = (None, note_cache.Reader())
 _memories = note_cache.Reader()
 
 
-def _safe_sections(root: Path, file: Path, blocked: Callable[[str], bool]) -> tuple[int, list[tuple[str, str]]]:
-    """Read one note now. Returns its size in characters and the sections that are safe to show."""
-    if not safe_path(root, file):
+def _safe_sections(root: Path, file: Path, blocked: Callable[[str], bool], *, provenance=False):
+    """Read a note once. Only screened text and, when requested, digests are cached."""
+    if not safe_path(root, file) or not file.is_file():
         raise OSError("not a plain file inside the workspace")
+    with file.open("rb") as stream:
+        raw = stream.read(MAX_FILE_BYTES + 1)
+    if len(raw) > MAX_FILE_BYTES:
+        raise OSError("note is too large")
+    text = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    if re.match(r"# AIKB (?:Personal|Work)(?: Memories| · .+)\n\nWorkspace: `[^`]+`\n", text):
+        return 0, ([], None)
     relative = file.relative_to(root).as_posix()
-    sections = []
-    for section, content, leading in _sections(file):
-        visible = _visible(f"{relative}\n{section}\n", content, leading, blocked)
+    rows = list(_section_rows(file, text))
+    counts = Counter(heading for heading, _, _, _ in rows)
+    sections, revisions = [], {}
+    for heading, body, leading, locator in rows:
+        visible = _visible(f"{relative}\n{heading}\n", _section_body(body), leading, blocked)
+        if provenance:
+            revisions[locator] = _digest(body.encode("utf-8"))
         if visible:
-            sections.append((section, visible))
-    return sum(len(section) + len(content) for section, content in sections), sections
+            selector = "@section " + locator if counts[heading] > 1 else heading
+            sections.append((heading, visible, selector, locator))
+    size = sum(sum(map(len, row)) for row in sections)
+    if provenance:
+        size += sum(len(locator) + len(digest) for locator, digest in revisions.items())
+    return size, (sections, (_digest(raw), revisions, _digest(text.encode("utf-8"))) if provenance else None)
 
 
 def _reader() -> note_cache.Reader:
@@ -264,7 +345,7 @@ def forget_unreadable(service, grants=None):
 def _documents(
     root: Path, meta: dict[str, Any], *, domains: set[str],
     domain: str | None, project: str | None, projects: list[str] | None, fresh: set[Path] | None = None,
-    scopes: set[str] | None = None, stop: threading.Event | None = None, grants=None,
+    scopes: set[str] | None = None, snapshots=None, stop: threading.Event | None = None, grants=None,
 ) -> Iterator[ranking.Document]:
     """Every section in scope that is safe to show. Blocked text stops here, before ranking.
 
@@ -309,10 +390,15 @@ def _documents(
             return _safe_sections(root, file, blocked)
 
         try:
-            sections = reader.get((root, scope), file, found, load, due=due, fresh=read_now)
+            if snapshots is not None and file in snapshots:
+                read_now.add(file)
+                sections, _ = snapshots[file] or ([], None)
+            else:
+                sections, _ = reader.get((root, scope), file, found, load, due=due, fresh=read_now)
         except (OSError, UnicodeError):
             return set(), []
-        return read_now, [ranking.Document(relative, section, content, (scope, note_project)) for section, content in sections]
+        return read_now, [ranking.Document(relative, heading, content, (scope, note_project, selector))
+                          for heading, content, selector, _ in sections]
 
     if stop is not None:
         for start in range(0, len(wanted), 8):
@@ -340,13 +426,17 @@ def _documents(
 class NoteWarmup:
     """One cancellable background pass over the currently granted legacy notes."""
 
-    def __init__(self, service: Any, assistant: str | None = None) -> None:
+    def __init__(self, service: Any, assistant: str | None = None, *, previous=None) -> None:
         self.stop = threading.Event()
-        self.thread = threading.Thread(target=self._run, args=(service, assistant),
+        self.thread = threading.Thread(target=self._run, args=(service, assistant, previous),
                                        name="aikb-note-warmup", daemon=True)
         self.thread.start()
 
-    def _run(self, service: Any, assistant: str | None) -> None:
+    def _run(self, service: Any, assistant: str | None, previous) -> None:
+        if previous is not None:
+            previous.join()
+        if self.stop.is_set():
+            return
         try:
             meta = service._read_meta()
             if not is_migrated(meta):
@@ -408,16 +498,17 @@ def _outdated(root: Path, documents: list[ranking.Document], fresh: set[Path]) -
     with _screen_lock:
         blocked, reader = _screener(), _reader()
     wrong = set()
-    current: dict[str, list[tuple[str, str]]] = {}
+    current = {}
     for document in documents:
         if isinstance(document.payload, dict) or root / document.title in fresh:
             continue
         if document.title not in current:
             try:
-                current[document.title] = _safe_sections(root, root / document.title, blocked)[1]
+                current[document.title] = _safe_sections(root, root / document.title, blocked)[1][0]
             except (OSError, UnicodeError):
                 current[document.title] = []
-        if (document.heading, document.body) not in current[document.title]:
+        if not any((document.heading, document.body, document.payload[2]) == row[:3]
+                   for row in current[document.title]):
             wrong.add(document.title)
             reader.forget((root, document.payload[0]), root / document.title)
     return wrong
@@ -491,6 +582,11 @@ def memory_texts(root: Path, domain: str, *, searching: bool, stop: threading.Ev
 
 
 def memory_document(memory: dict[str, Any]) -> ranking.Document:
+    if scopes := memory.get("scopes"):
+        domains, projects = zip(*(scope.partition("/")[::2] for scope in scopes))
+        return ranking.Document(" ".join([memory["predicate"], *sorted(set(projects) - {""})]), "",
+                                memory["value"], memory, MEMORY_BOOST,
+                                labels=" ".join([*sorted(set(domains)), memory["kind"]]))
     return ranking.Document(f"{memory['predicate']} {memory['project'] or ''}", "", memory["value"], memory, MEMORY_BOOST,
                             labels=f"{memory['domain']} {memory['kind']}")
 
@@ -506,25 +602,25 @@ def _note_result(document: ranking.Document, terms: list[str]) -> dict[str, Any]
         excerpt = "…" + excerpt
     if start + MAX_EXCERPT < len(content):
         excerpt += "…"
-    identity = hashlib.sha256(f"legacy:{path}:{section}".encode()).hexdigest()
-    scope, note_project = document.payload
+    identity = hashlib.sha256(f"legacy:{path}:{document.payload[2]}".encode()).hexdigest()
+    scope, note_project, selector = document.payload
     return {
         "claim_id": identity, "slot_key": identity, "kind": "legacy-markdown",
         "predicate": section, "value": excerpt, "domain": scope,
-        "project": note_project, "target_file": path, "section": section,
+        "project": note_project, "target_file": path, "section": selector,
         "sources": ["legacy-markdown"], "user_corrected": False,
     }
 
 
 def search(
     root: Path, meta: dict[str, Any], query: str, memories: list[dict[str, Any]], *, domains: set[str],
-    domain: str | None, project: str | None, projects: list[str] | None, meaning: Any = None, scopes: set[str] | None = None,
+    domain: str | None, project: str | None, projects: list[str] | None, meaning: Any = None, scopes: set[str] | None = None, snapshots=None,
 ) -> list[dict[str, Any]]:
     """Rank approved memories and migrated notes together. `memories` must already be access-filtered."""
     outdated: set[str] = set()
     for _ in range(3):
         fresh: set[Path] = set()
-        notes = _documents(root, meta, domains=domains, domain=domain, project=project, projects=projects, fresh=fresh, scopes=scopes)
+        notes = _documents(root, meta, domains=domains, domain=domain, project=project, projects=projects, fresh=fresh, scopes=scopes, snapshots=snapshots)
         if query.strip():
             rank = meaning.rank if meaning else ranking.rank
             found: Iterable[ranking.Document] = rank(query, chain(map(memory_document, memories), notes))

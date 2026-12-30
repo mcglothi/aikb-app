@@ -28,6 +28,7 @@ PY
   --exclude-module tkinter --exclude-module pytest \
   "$RC/packaging/aikb_entry.py" >"$O/pyinstaller.log" 2>&1
 APP=$B/dist/AIKB.app
+"$VENV/bin/python" -B "$RC/packaging/licenses.py" "$B/build/AIKB" "$APP/Contents/Resources/LICENSES.txt" | tee "$O/licenses.log"
 OLDEST=14.0  # Homebrew's Python only runs on the macOS it was built on: build with one from python.org or uv
 TOO_NEW=$(find "$APP" -type f -print0 | while IFS= read -r -d '' f; do
   if ! file -b "$f" | grep -q Mach-O; then continue; fi

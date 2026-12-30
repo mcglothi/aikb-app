@@ -8,7 +8,7 @@ without force. Only then is the folder brought up to it, by the same code that p
 
 Notes are never rewritten. Going back is also a new commit, so other computers follow it with an ordinary pull.
 """
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import datetime as dt
 import hashlib
 import json
@@ -76,6 +76,8 @@ def _guarded(work):
             return work(*args, **more)
         except Stop as stop:
             return _answer(stop.status, **stop.more)
+        except platform_dirs.WorkspaceChanged as exc:
+            return _answer("error", message=str(exc))
         except memory_store.Unavailable as exc:
             return dict(status=str(exc), message=memory_store.WORDS.get(str(exc), str(exc)))
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
@@ -231,14 +233,15 @@ def _plan(root, remote, safety, back, sign=False):
     repo = _repo(root)
     head = repo.head()
     if back:
+        check_current = not sign  # run() has already checked under the operation lock
         marker = json.loads((root / MARKER).read_bytes())
         if marker.get("migrated_from_format") != 1 or not marker.get("upgrade_base"):
             raise Stop("not_2")
-        record_sync._recall(root)  # a computer that has not read its records yet does so now
+        record_sync._recall(root, check_current=check_current)  # a computer that has not read its records yet does so now
         store = memory_store._store(root)
         if not hasattr(store, "index"):
             raise memory_store.Unavailable("records_folder_unavailable")
-        if memory_store.unfinished(root):
+        if memory_store.unfinished(root, check_current=check_current):
             raise Stop("sync_first")
         unsynced = len(record_sync._ours(repo, store))
     else:
@@ -378,7 +381,8 @@ def _build(repo, parent, files, message, sign):
 
 def _export(root):
     """The memories as text the person can read, because 1.x cannot."""
-    answer = memory_store.recall(root, memory_store.known_scopes(root))
+    scopes = memory_store.known_scopes(root, check_current=False)
+    answer = memory_store.recall(root, scopes, check_current=False)
     found = {}
     for m in answer["memories"]:
         found.setdefault("/".join(filter(None, (m["domain"], m["project"]))), []).append("- " + m["value"].replace("\n", "\n  "))
@@ -469,16 +473,32 @@ def _private(safety):
     return found.get("warning")
 
 
-def _locked(file, work, busy="running"):
+def lock_path(root, git_dir):
+    if os.name != "nt":
+        return git_dir / LOCK
+    # An open file inside the workspace prevents Windows from renaming it.
+    info = root.stat()
+    path = platform_dirs.state_dir() / "upgrade-locks" / f"{info.st_dev}-{info.st_ino}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+@contextmanager
+def operation_lock(file, busy="running"):
     with file.open("a+b") as lock:
         try:
             filelock.lock_nb(lock.fileno())
         except filelock.LockHeld:
             raise Stop(busy) from None
         try:
-            return work()
+            yield
         finally:
             filelock.unlock(lock.fileno())
+
+
+def _locked(file, work, busy="running"):
+    with operation_lock(file, busy):
+        return work()
 
 
 @_guarded
@@ -487,6 +507,7 @@ def run(root, confirmation, remote="origin", *, safety, back=False, step=lambda 
     root = Path(root).resolve()
 
     def work():
+        platform_dirs.require_save(root)
         repo, plan = _plan(root, remote, safety, back, sign=True)
         if not confirmation or confirmation != plan["confirmation"]:
             raise Stop("changed")
@@ -545,8 +566,8 @@ def run(root, confirmation, remote="origin", *, safety, back=False, step=lambda 
     repo = _repo(root)
     if back and memory_store.is_format3(root) and not pending(root):
         sync = memory_store._store(root).local / "sync.lock"
-        return _locked(repo.dir / LOCK, lambda: _locked(sync, work, "sync_running"))
-    return _locked(repo.dir / LOCK, work)
+        return _locked(lock_path(root, repo.dir), lambda: _locked(sync, work, "sync_running"))
+    return _locked(lock_path(root, repo.dir), work)
 
 
 @_guarded
@@ -558,6 +579,7 @@ def resume(root, *, step=lambda phase: None):
     repo = record_sync._Repo(root)
 
     def work():
+        platform_dirs.require_save(root)
         journal = repo.dir / JOURNAL
         try:
             data = json.loads(journal.read_bytes())
@@ -580,4 +602,4 @@ def resume(root, *, step=lambda phase: None):
             _write(journal, data)
         return _finish_or_wait(root, repo, data, step)
 
-    return _locked(repo.dir / LOCK, work)
+    return _locked(lock_path(root, repo.dir), work)

@@ -226,8 +226,20 @@
       better = el("input", { type: "checkbox", id: "better-search", checked: true, "aria-describedby": "better-search-help" });
       better.addEventListener("change", () => api().better_search(better.checked));
     }
+    const fresh = el("div", {});
     page.replaceChildren(...[
       el("h1", { text: "Welcome to AIKB" }),
+      info.missing && el("section", {cls: "choice"}, el("p", {text: info.missing}),
+        el("p", {text: "If it is on a drive that isn't connected, connect it and try again"}),
+        button("Try again", async () => {
+          const res = await api().retry_workspace();
+          leaving = res.status === "ok";
+          if (!leaving) say(res.message);
+        }, {id: "retry-folder"}),
+        button("Find my folder…", async () => {
+          const res = await api().choose_folder();
+          if (res.status === "ok") await use(res.path, false);
+        }, {id: "find-folder", cls: "btn go"})),
       el("p", { cls: "lead", text: "One memory for all your AI assistants, in plain files that stay yours." }),
       better && el("section", { cls: "extra" }, el("label", { cls: "pick" }, better, "Let assistants find memories even when the words differ (" + info.search_mb + " MB, recommended)"),
         el("p", { id: "better-search-help", text: "AIKB downloads a search model once, from Hugging Face, while you work. It runs on this computer, and your memories stay here. You can also add it later in Settings." })),
@@ -235,18 +247,30 @@
         el("p", { text: one.path }),
         button("Open it", () => use(one.path, false), { cls: "btn go" }),
         el("p", { cls: "note", text: "If it is version 1.x, AIKB shows what an upgrade changes before it changes anything." }))),
-      el("section", { cls: "choice" }, el("h2", { text: "I am new to AIKB" }), el("p", { id: "defpath", text: "Your memories go in this folder: " + info.default }),
+      !info.missing && el("section", { cls: "choice" }, el("h2", { text: "I am new to AIKB" }), el("p", { id: "defpath", text: "Your memories go in this folder: " + info.default }),
         button("Create my AIKB", () => use(info.default, true), { id: "create", cls: info.candidates.length ? "btn" : "btn go" })),
       fromRepository(info),
       info.os === "Windows" ? fromWsl(info) : null,
-      el("section", { cls: "choice" }, el("details", {}, el("summary", {}, el("h2", { text: "Choose the folder myself" })),
+      !info.missing && el("section", { cls: "choice" }, el("details", {}, el("summary", {}, el("h2", { text: "Choose the folder myself" })),
         el("p", { text: "An empty folder for a new AIKB, or a folder that already holds one." }),
         button("Choose a folder…", async () => {
           const res = await api().choose_folder();
           if (res.status === "ok") await use(res.path, false);
         }, { id: "pick" }))),
+      info.missing && el("section", {cls: "choice"}, el("h2", {text: "Start fresh"}),
+        button("Choose a folder for a new AIKB…", async () => {
+          const res = await api().choose_folder();
+          if (res.status !== "ok") return;
+          const confirm = button("Start a new AIKB", () => use(res.path, true), {cls: "btn go"});
+          fresh.replaceChildren(el("p", {text: "Start a new AIKB in " + res.path + "?"}), confirm,
+            button("Cancel", () => {
+              fresh.replaceChildren();
+              document.getElementById("start-fresh").focus();
+            }));
+          confirm.focus();
+        }, {id: "start-fresh"}), fresh),
       msg].filter(Boolean));
-    (page.querySelector(".found button") || document.getElementById("create")).focus();
+    (document.getElementById("find-folder") || page.querySelector(".found button") || document.getElementById("create")).focus();
     window.__aikbWelcomeReady = true;
   }
 

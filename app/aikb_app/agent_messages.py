@@ -6,11 +6,12 @@ A message is another program's text. It approves no memory and changes no access
 """
 from __future__ import annotations
 
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 import re, uuid
 from pathlib import Path
 
-from aikb_app import app_settings, memory_store
+from aikb_app import app_settings, memory_store, platform_dirs
 from aikb_app import messages as im
 
 RESERVED = {"owner", "you", "broadcast", "everyone", "archive", "unknown-agent"}
@@ -117,15 +118,22 @@ class Mailbox(im.MessagesOwner):
 
     def call(self, tool: str, args: dict) -> tuple[str, bool]:
         try:
-            with im._locked(self.workspace_dir):  # access is asked for inside, so that taking it away counts at once
+            with im._locked(self.workspace_dir, save=tool != "aikb_messages_read"):  # access is asked for inside, so that taking it away counts at once
                 box = mailbox_of(self.service, self.assistant)
                 if not box:
                     return OFF, True
                 if not self._im_available():
                     return "Refused: this AIKB holds no messages folder.", True
-                self._finish_interrupted()  # what a crash left half done would be missing from the answer
+                if tool != "aikb_messages_read":
+                    self._finish_interrupted()
+                else:
+                    with suppress(platform_dirs.WorkspaceChanged):
+                        platform_dirs.require_current(self.workspace_dir)
+                        self._finish_interrupted()
                 return {"aikb_messages_read": self._read, "aikb_messages_send": self._send,
                         "aikb_messages_done": self._done}[tool](box, **args)
+        except platform_dirs.WorkspaceChanged as exc:
+            return str(exc), True
         except (OSError, memory_store.Unavailable):
             return "Refused: AIKB could not use the messages just now. Try again.", True
 

@@ -24,7 +24,7 @@ EXE = "C:\\Users\\Ann Lee\\AppData\\Local\\Programs\\AIKB\\aikb-cli.exe"
 CLAUDE = """#!/bin/sh
 # claude mcp add --scope user aikb -- command args...
 [ "$2" = add ] && shift 6 || { [ "$2" = remove ] && set --; }
-exec python3 - "$HOME/.claude.json" "$@" <<'PY'
+exec python3 - "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" "$@" <<'PY'
 import json, os, sys
 f, c = sys.argv[1], sys.argv[2:]
 d = json.load(open(f)) if os.path.exists(f) else {}
@@ -64,6 +64,33 @@ class Wsl(unittest.TestCase):
     def state(self, name):
         return next(h["state"] for h in self.owner.harness_list(self.place)["harnesses"] if h["id"] == name)
 
+    def test_claude_permission_in_wsl(self):
+        (self.home / "claude settings").mkdir()
+        self.home.joinpath(".bash_profile").write_text('export CLAUDE_CONFIG_DIR="$HOME/claude settings"\n')
+        shown = self.owner.harness_preview("claude-code", self.place)
+        selection = dict(connection=shown["token"], permission=shown["permission"]["token"])
+        self.assertEqual(self.owner.harness_connect("claude-code", selection, self.place)["status"], "ok")
+        settings = self.home / "claude settings/settings.json"
+        self.assertEqual(json.loads(settings.read_bytes())["permissions"]["allow"], ["mcp__aikb__*"])
+        self.assertEqual(self.owner.harness_disconnect("claude-code", self.place)["status"], "ok")
+        self.assertEqual(json.loads(settings.read_bytes())["permissions"]["allow"], [])
+
+    def test_permission_bulk_in_wsl(self):
+        computer = wh.computer(self.place)
+        for app in ("codex", "gemini-cli"):
+            h = hs.BY_ID[app]
+            path = Path(computer.file(h))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(hs.snippet(h, computer.command(app)), encoding="utf-8")
+        rows = [dict(id=row["id"], token=row["permission"]["token"])
+                for row in self.owner.harness_list(self.place)["harnesses"] if row.get("permission")]
+        result = self.owner.harness_permission(rows, None, self.place)
+        self.assertEqual(result["status"], "ok", result)
+        self.assertIn('default_tools_approval_mode = "approve"', (self.home / "my codex/config.toml").read_text())
+        gemini = json.loads((self.home / ".gemini/settings.json").read_bytes())
+        self.assertIs(gemini["mcpServers"]["aikb"]["trust"], True)
+        self.assertEqual({row["place"] for row in self.owner.restart_hints()["waiting"]}, {self.place})
+
     def test_its_own_command(self):
         settings = self.home / ".claude.json"
         settings.write_text(json.dumps({"mcpServers": {"bank": {"command": "bank", "env": {"KEY": SECRET}}}}))
@@ -73,13 +100,43 @@ class Wsl(unittest.TestCase):
         done = self.owner.harness_connect("claude-code", shown["token"], self.place)
         self.assertEqual(done["status"], "ok", done)
         now = json.loads(settings.read_text())["mcpServers"]
-        self.assertEqual(now["aikb"], {"command": "/mnt/c/Users/Ann Lee/AppData/Local/Programs/AIKB/aikb-cli.exe", "args": ["mcp", "--assistant", "claude-code"]})
+        self.assertEqual(now["aikb"], {"command": "/mnt/c/Users/Ann Lee/AppData/Local/Programs/AIKB/aikb-cli.exe", "args": ["mcp", "--wsl-place", self.place, "--assistant", "claude-code"]})
         self.assertIn("bank", now)
         self.assertEqual(self.state("claude-code"), "connected")
         self.assertTrue((pd.state_dir() / "harness-backups/claude-code-wsl-Ubuntu-24.04.json").exists())
         self.assertFalse((self.base / "windows/.claude.json").exists())
         self.assertEqual(self.owner.harness_disconnect("claude-code", self.place)["status"], "ok")
         self.assertEqual(set(json.loads(settings.read_text())["mcpServers"]), {"bank"})
+
+    def test_a_connection_from_rc3_stays_connected(self):
+        self.assertEqual(self.state("claude-code"), "ready")
+        shown = self.owner.harness_preview("claude-code", self.place)
+        self.assertEqual(self.owner.harness_connect("claude-code", shown["token"], self.place)["status"], "ok")
+        settings = self.home / ".claude.json"
+        old = json.loads(settings.read_text())
+        old["mcpServers"]["aikb"]["args"] = ["mcp", "--assistant", "claude-code"]
+        settings.write_text(json.dumps(old))
+        self.assertEqual(self.state("claude-code"), "connected")
+        old["mcpServers"]["aikb"]["args"] = ["mcp", "--assistant", "codex"]
+        settings.write_text(json.dumps(old))
+        self.assertEqual(self.state("claude-code"), "different")
+
+    def test_rc3_permission_changes_only_prompt_for_restart_after_reconnect(self):
+        app = "claude-code"
+        computer = wh.computer(self.place)
+        settings = self.home / ".claude.json"
+        computer.command(app)  # discover the Windows executable before constructing the old command
+        settings.write_text(hs.snippet(hs.BY_ID[app], computer.before(app)))
+        row = next(row for row in self.owner.harness_list(self.place)["harnesses"] if row["id"] == app)
+        self.assertTrue(row["reconnect"])
+        self.assertEqual(self.owner.harness_permission(dict(id=app, enable=True), row["permission"]["token"],
+                                                      self.place)["status"], "ok")
+        self.assertEqual(self.owner.restart_hints()["waiting"], [])
+        shown = self.owner.harness_preview(app, self.place)
+        self.assertEqual(self.owner.harness_connect(app, shown["token"], self.place)["status"], "ok")
+        self.assertEqual(json.loads(settings.read_bytes())["mcpServers"]["aikb"]["args"],
+                         computer.command(app)[1:])
+        self.assertEqual([row["place"] for row in self.owner.restart_hints()["waiting"]], [self.place])
 
     def test_a_settings_file(self):
         self.script(self.home / ".local/bin/opencode", "#!/bin/sh\n")
@@ -200,10 +257,13 @@ class Screen(test_upgrade_window.Browser, Wsl):
         self.until("Boolean(document.querySelector('[data-harness=\"claude-code\"] button'))")
         self.assertEqual(self.cdp.eval("document.activeElement.id"), "harness-place")
         self.cdp.eval("document.querySelector('[data-harness=\"claude-code\"] button').click()")
+        self.until("Boolean(document.querySelector('.harness-panel details'))")
+        self.cdp.eval("document.querySelector('.harness-panel details').open = true")
         self.see("/mnt/c/Users/Ann Lee", "harnesses")
         self.picture("wsl-apps")
         self.click("Add to Claude Code")
         self.see("Connected", "harnesses")
+        self.until("Boolean(document.querySelector('[data-harness=claude-code] .harness-access[open] [data-assistant=claude-code]'))")
         self.assertIn("aikb", (self.home / ".claude.json").read_text())
 
 

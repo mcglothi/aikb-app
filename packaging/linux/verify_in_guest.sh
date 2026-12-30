@@ -10,7 +10,7 @@ out=$(AIKB/install.sh 2>&1); rc=$?
 [[ $rc -eq 0 ]] && ok "install rc=0" || bad install "$out"
 [[ -x .local/bin/aikb ]] && ok launcher || bad launcher
 grep -q '^Name=AIKB$' .local/share/applications/aikb.desktop && ok desktop-entry || bad desktop-entry
-v=$(.local/bin/aikb --version 2>&1); echo "$v" | grep -q '"2.0.0-rc.3"' && ok "version $v" || bad version "$v"
+v=$(.local/bin/aikb --version 2>&1); echo "$v" | grep -q '"2.0.0-rc.6"' && ok "version $v" || bad version "$v"
 m=$(.local/bin/aikb mcp --assistant claude-code 2>&1); echo "$m" | grep -q "No AIKB workspace is set up yet" && ok "mcp explains missing workspace" || bad mcp-noworkspace "$m"
 mkdir -p "My AIKB"; echo "- keep me" > "My AIKB/notes.md"
 r=$($GUI .local/bin/aikb --workspace "$HOME/My AIKB" --measure-ready 2>&1 | tail -1)
@@ -27,12 +27,12 @@ mkdir -p nogit/bin nogit/ws; for t in python3 sh bash env; do ln -sf "$(command 
 mkdir -p nogit/ws/.git; echo "# i" > nogit/ws/_index.md && echo "s: 1" > nogit/ws/_state.yaml
 out=$($GUI env PATH="$PWD/nogit/bin" .local/bin/aikb --workspace nogit/ws --measure-ready 2>&1); r=$?
 [[ $r -eq 0 ]] && grep -q first_interactive_ms <<<"$out" && [[ ! -e nogit/ws/.aikb ]] && ok "no git installed: 1.x folder opens, nothing written" || bad "no-git" "rc=$r $(echo "$out" | tail -3)"
-# next beta: same files, manifest says rc.4; ./install.sh must pick "update" on its own
+# next beta: same files, manifest says rc.7; ./install.sh must pick "update" on its own
 cp -a AIKB AIKB-next && python3 - <<'PY'
-import json; p="AIKB-next/aikb-manifest.json"; m=json.load(open(p)); m["app_version"]="2.0.0-rc.4"; open(p,"w").write(json.dumps(m, indent=2)+"\n")
+import json; p="AIKB-next/aikb-manifest.json"; m=json.load(open(p)); m["app_version"]="2.0.0-rc.7"; open(p,"w").write(json.dumps(m, indent=2)+"\n")
 PY
 out=$(AIKB-next/install.sh 2>&1); st=$(AIKB/install.sh status 2>&1)
-[[ $? -eq 0 ]] && grep -q '"action": "update"' <<<"$out" && grep -q '2.0.0-rc.4' <<<"$st" && ok "install.sh updates rc.3 -> rc.4 by itself" || bad "update-rc3" "$(echo "$out" | head -5)"
+[[ $? -eq 0 ]] && grep -q '"action": "update"' <<<"$out" && grep -q '2.0.0-rc.7' <<<"$st" && ok "install.sh updates rc.6 -> rc.7 by itself" || bad "update-next" "$(echo "$out" | head -5)"
 .local/bin/aikb --version >/dev/null 2>&1 && ok "app runs after update" || bad "post-update run"
 out=$(AIKB/install.sh uninstall 2>&1); [[ $? -eq 0 && ! -e .local/bin/aikb ]] && ok uninstall || bad uninstall "$out"
 [[ "$(cat "My AIKB/notes.md")" == "- keep me" ]] && ok "workspace untouched by uninstall" || bad workspace

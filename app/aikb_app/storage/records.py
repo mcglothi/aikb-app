@@ -1,4 +1,4 @@
-"""AIKB record format 4 and its replay, without I/O. FORMAT-4.md is the specification; "rule n" means one of its rules."""
+"""AIKB records and replay, without I/O. FORMAT-5.md extends the rules in FORMAT-4.md."""
 from base64 import b32decode, b32encode
 from collections import defaultdict, namedtuple
 from datetime import date
@@ -9,10 +9,12 @@ import re
 import secrets
 import unicodedata
 
-VERSION = 4
+VERSION, LATEST_VERSION = 4, 5  # singleton writes and workspace marker still use 4
 DIR, HELD, EXT = "_records", "held", ".aikb-record"
 LIMIT = 1 << 20  # bytes in a record, with LF line endings
 MAX_ENTRIES, MAX_TAGS = 100, 8
+MAX_USER_TAGS = 50
+TAG_FIELDS = ("tags_add", "tags_remove")
 
 B = "[a-z2-7]"
 ID, DAMAGE, REVISION = (re.compile(p) for p in (B + "{26}", f"x-{B}{{26}}", B + "{26}:(0|[1-9][0-9]{0,2})"))
@@ -22,6 +24,7 @@ SCOPE = re.compile("[a-z0-9][a-z0-9/_-]{0,63}")
 DATE = re.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}(T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z)?")
 BLANK = "\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(map(chr, range(0x2000, 0x200B)))
 BLANKS = re.compile(f"[{BLANK}]+")
+LINE_BREAK = re.compile("[\n\v\f\r\x1c-\x1e\x85\u2028\u2029]")
 ASCII_LOWER = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
 
 
@@ -156,6 +159,40 @@ def topic_fields(topic):
     return {"topic": topic}
 
 
+def tag_key(value):
+    return unicodedata.normalize("NFC", _candidate_layout(value).casefold())
+
+
+def _user_tags(values):
+    return (isinstance(values, list) and 1 <= len(values) <= MAX_USER_TAGS
+            and all(isinstance(v, str) and 1 <= len(v) <= 40 and tag_key(v) and not LINE_BREAK.search(v)
+                    for v in values)
+            and len(set(map(tag_key, values))) == len(values))
+
+
+def scopes_of(entry):
+    return tuple(entry["scopes"]) if "scopes" in entry else (entry["scope"],) if "scope" in entry else ()
+
+
+def candidates_of(workspace, entry):
+    """Original candidate keys by scope, including the implicit keys of early v5 entries."""
+    scopes = scopes_of(entry)
+    if not scopes or entry.get("value") is None:
+        return {}
+    if "candidates" in entry:
+        return entry["candidates"]
+    keys = {s: candidate(workspace, s, entry["value"]) for s in scopes} if len(scopes) > 1 else {}
+    if "candidate" in entry:
+        keys[scopes[0]] = entry["candidate"]
+    return keys
+
+
+def candidate_fields(scopes, keys):
+    if len(scopes) > 1:
+        return {"candidates": keys}
+    return {"candidate": keys[scopes[0]]} if scopes and scopes[0] in keys else {}
+
+
 def _list(of, least=1):
     return lambda v: isinstance(v, list) and len(v) >= least and all(map(of, v)) and len(set(v)) == len(v)
 
@@ -188,18 +225,30 @@ def _entry(required, optional=()):
     return _object({"kind": _text, **required}, optional)
 
 
+_scope_list = _list(_match(SCOPE))
+
+
+def _kinds(about, detail):
+    return {
+        "add": _entry({**about, "value": _value}, detail),
+        "replace": _entry({**about, **_parents, "value": _value}, detail),
+        "delete": _entry({**about, **_parents}),
+        "resolve": _entry({**about, "value": lambda v: v is None or _value(v), "parents": _list(
+            lambda v: _text(v) and any(p.fullmatch(v) for p in (REVISION, DAMAGE, ID)))}, detail),
+        "reject": _entry({"candidate": _id}),
+        "retract": _entry({"operation": _id, "records": _list(_id)}),
+        "dismiss": _entry({"record": lambda v: _text(v) and (ID.fullmatch(v) or DAMAGE.fullmatch(v))}),
+    }
+
+
 KINDS = {
-    "add": _entry({**_about, "value": _value}, _detail),
-    "replace": _entry({**_about, **_parents, "value": _value}, _detail),
-    "delete": _entry({**_about, **_parents}),
-    "resolve": _entry({**_about, "value": lambda v: v is None or _value(v), "parents": _list(
-        lambda v: _text(v) and any(p.fullmatch(v) for p in (REVISION, DAMAGE, ID)))}, _detail),
-    "reject": _entry({"candidate": _id}),
-    "retract": _entry({"operation": _id, "records": _list(_id)}),
-    "dismiss": _entry({"record": lambda v: _text(v) and (ID.fullmatch(v) or DAMAGE.fullmatch(v))}),
+    VERSION: _kinds(_about, _detail),
+    LATEST_VERSION: _kinds({"memory": _id, "scopes": lambda v: _scope_list(v) and v == sorted(v)},
+                          {**_detail, "candidates": lambda v: isinstance(v, dict) and all(map(_id, v.values())),
+                           **dict.fromkeys(TAG_FIELDS, _user_tags)}),
 }
 RECORD = _object(
-    {"version": lambda v: v == VERSION and type(v) is int, "workspace": _id, "nonce": _id,
+    {"version": lambda v: type(v) is int and v in KINDS, "workspace": _id, "nonce": _id,
      "entries": lambda v: isinstance(v, list) and 1 <= len(v) <= MAX_ENTRIES,
      "basis": _object({"type": lambda v: v in ("explicit", "policy"), "by": _text}, {"policy": _text, "reason": _text})},
     {"created_at": _date, "imported_from": _text, "extracted_by": _text,
@@ -207,15 +256,23 @@ RECORD = _object(
 
 
 def check(record):
-    """Raise ValueError unless this is a valid version 4 record, seen as one combined action."""
+    """Raise ValueError unless this is a valid record, seen as one combined action."""
     if not RECORD(record):
         raise ValueError("a field is unknown, missing or malformed")
     entries = record["entries"]
+    validators = KINDS[record["version"]]
     for e in entries:
-        if not (isinstance(e, dict) and isinstance(e.get("kind"), str) and e["kind"] in KINDS and KINDS[e["kind"]](e)):
+        if not (isinstance(e, dict) and isinstance(e.get("kind"), str) and e["kind"] in validators and validators[e["kind"]](e)):
             raise ValueError("an entry is malformed")
-        if e.get("value", "") is None and e.keys() & _detail.keys():
+        if e.get("value", "") is None and e.keys() & (_detail.keys() | set(TAG_FIELDS)):
             raise ValueError("a resolve to nothing has no details")
+        if "candidates" in e and (e.get("value") is None or "candidate" in e
+                                  or len(scopes_of(e)) < 2 or e["candidates"].keys() != set(scopes_of(e))):
+            raise ValueError("a candidate is needed for each scope")
+        if set(map(tag_key, e.get("tags_add", ()))) & set(map(tag_key, e.get("tags_remove", ()))):
+            raise ValueError("a tag is both added and removed")
+        if e["kind"] == "add" and "tags_remove" in e:
+            raise ValueError("a new memory has no tags to remove")
     kinds = {e["kind"] for e in entries}
     if "dismiss" in kinds and len(kinds) > 1:
         raise ValueError("a dismissal stands alone")
@@ -225,10 +282,11 @@ def check(record):
     if len(set(memories)) < len(memories):
         raise ValueError("two entries concern one memory")
     if ({e["candidate"] for e in entries if e["kind"] == "reject"}
-            & {e.get("candidate") for e in entries if e["kind"] != "reject"}):
+            & {key for e in entries for key in candidates_of(record["workspace"], e).values()}):
         raise ValueError("a suggestion is both used and rejected")
     if record["basis"]["type"] == "policy" and any(
-            e["kind"] == "add" and e.get("candidate") != candidate(record["workspace"], e["scope"], e["value"]) for e in entries):
+            e["kind"] == "add" and (len(scopes_of(e)) != 1
+                or e.get("candidate") != candidate(record["workspace"], scopes_of(e)[0], e["value"])) for e in entries):
         raise ValueError("a policy add needs the candidate of its own text")
     if len(tags_of(record)) > MAX_TAGS:
         raise ValueError(f"a record can change at most {MAX_TAGS} memories; split it under one operation")
@@ -317,7 +375,7 @@ def read(name, raw, workspace):
         ref, code = form[1].decode(), "invalid_record"
         try:
             record = json.loads(form[2].decode(), object_pairs_hook=_unique, parse_constant=_refuse)
-            if isinstance(record, dict) and type(record.get("version")) is int and record["version"] > VERSION:
+            if isinstance(record, dict) and type(record.get("version")) is int and record["version"] > LATEST_VERSION:
                 code = "newer_version"
             else:
                 check(record)
@@ -342,16 +400,46 @@ def read(name, raw, workspace):
 
 # Replay
 
-View = namedtuple("View", "tips problems state scopes used damage affected_damage")
+View = namedtuple("View", "tips problems state scopes used damage affected_damage tags")
 Reason = namedtuple("Reason", "code memory", defaults=(None,))
 Answer = namedtuple("Answer", "values complete reasons notices", defaults=((), ()))
 OPEN = "held"  # the state of a memory that cannot be shown
 VIRTUAL = {"kind": "retract"}
 
 
-def state_of(e):
+def state_of(e, strict=False, workspace=None):
     """Rule 17: the parts in which tips, and the active and known states, must agree."""
-    return (e["scope"], e["value"], e.get("valid_from"), e.get("valid_to"), e.get("topic", "")) if e.get("value") is not None else None
+    if e.get("value") is None:
+        return None
+    state = (scopes_of(e), e["value"], e.get("valid_from"), e.get("valid_to"), e.get("topic", ""))
+    if strict:
+        state += (tuple(sorted(candidates_of(workspace, e).items())), e.get("evidence"), e.get("observed_at"),
+                  tuple(sorted(e.get("source", {}).items())) if "source" in e else None)
+    return state
+
+
+def _kept_candidates(workspace, scopes, value, parent):
+    keys = candidates_of(workspace, parent)
+    return {s: keys[s] if s in keys else candidate(workspace, s, value)
+            for s in scopes if s in keys or s not in scopes_of(parent) or len(scopes) > 1}
+
+
+def _replay_tags(rows, parents, ordered):
+    """Walk from children to parents so only descendant operations suppress older ones."""
+    seen, added, removed = defaultdict(set), {}, set()
+    for rev in reversed(ordered):
+        newer = seen.pop(rev, set())
+        entry = rows[rev]
+        adds = {tag_key(v): v for v in entry.get("tags_add", ())}
+        removes = set(map(tag_key, entry.get("tags_remove", ())))
+        for key in adds.keys() - newer:
+            added[key] = min(added.get(key, adds[key]), adds[key])
+        removed.update(removes - newer)
+        if after := newer | adds.keys() | removes:
+            for p in parents[rev]:
+                if p in rows:
+                    seen[p].update(after)
+    return tuple(added[k] for k in sorted(added.keys() - removed))
 
 
 class Index:
@@ -359,6 +447,7 @@ class Index:
 
     def __init__(self, workspace):
         self.workspace = workspace
+        self.sources = {}
         self.items, self.active, self.here, self.held = {}, set(), set(), set()
         self.names = {}                      # canonical file name -> ref, for intact records
         self.rows = defaultdict(list)        # memory -> [(revision, entry, item)]
@@ -369,14 +458,15 @@ class Index:
         self.parts = {}                      # operation -> (of, {part: count})
         self.dirty = set()
         self.values = defaultdict(dict)      # scope -> {memory: (value, topic, saved)}
+        self.user_tags = {}                   # memory -> display labels for active, recallable memories
         self.trouble = {}                    # memory -> (reason codes, notice codes, scopes)
         self.damage = {}                     # memory -> refs of the flawed items that affect it
 
     def _links(self, item):
         for e in item.entries:
             if "memory" in e:
-                if e.get("candidate"):
-                    yield ("candidate", e["candidate"]), e["memory"]
+                for key in candidates_of(self.workspace, e).values():
+                    yield ("candidate", key), e["memory"]
                 if e["kind"] == "add" and item.operation:
                     yield ("operation", item.operation["id"]), e["memory"]
                 for p in e.get("parents", ()):
@@ -431,7 +521,12 @@ class Index:
             group.discard(ref)
         for e in item.entries:
             if "memory" in e:
-                self.rows[e["memory"]] = [r for r in self.rows[e["memory"]] if r[2] is not item]
+                memory = e["memory"]
+                remaining = [r for r in self.rows[memory] if r[2] is not item]
+                if remaining:
+                    self.rows[memory] = remaining
+                else:
+                    del self.rows[memory]
             elif e["kind"] == "dismiss":
                 self.dismissed[e["record"]].discard(ref)
         for key, row in self._decisions(item):
@@ -474,6 +569,9 @@ class Index:
     def _here(self, ref, live):
         return (live is None or ref in live) and not self._declined(ref, live)
 
+    def upgraded(self, memory):
+        return any("scopes" in e for _, e, _ in self.rows.get(memory, ()))
+
     def view(self, memory, live=None):
         """Section 4, for the records in `live`, or for all known ones."""
         rows, parents, items, used = {}, {}, {}, set()
@@ -496,7 +594,8 @@ class Index:
             rows[key] = VIRTUAL
 
         problems, damage, affected_damage, blocks = {}, set(), set(), defaultdict(set)
-        candidates = {e["candidate"] for e in rows.values() if "candidate" in e}
+        keys = {k: candidates_of(self.workspace, e) for k, e in rows.items()}
+        candidates = {c for mapping in keys.values() for c in mapping.values()}
         for c in candidates:
             for key, _, item in self.deciding.get(("candidate", c), ()):
                 used.add(item.ref)
@@ -514,19 +613,25 @@ class Index:
                         problems[ref] = item.code
                         damage.add(ref)
 
-        covers, settled = {}, set()
+        covers, settled, ordered = {}, set(), []
+        strict = self.upgraded(memory)
         def visit(key):
             e, known = rows[key], [p for p in parents[key] if p in rows]
-            same = [covers[p] for p in known if rows[p].get("candidate") == e.get("candidate")]
-            if e["kind"] == "resolve":
+            if "scope" in e and any("scopes" in rows[p] for p in known):
+                problems[key] = "invalid_record"
+            resolving = e["kind"] == "resolve"
+            covers[key] = {}
+            for c in keys[key].values():
+                same = [covers[p][c] for p in known if c in covers[p]]
+                covers[key][c] = (set(parents[key]).union(*same) if resolving
+                                  else set.intersection(*same) if same else set())
+            if resolving:
                 settled.update(parents[key])
-                covers[key] = set(parents[key]).union(*same)
-                keeps = {rows[p]["candidate"] if rows[p]["scope"] == e["scope"] else candidate(self.workspace, e["scope"], e["value"])
-                         for p in known if "candidate" in rows[p] and rows[p]["value"] == e["value"]}
-                if keeps and e.get("candidate") not in keeps:
+                keeps = [_kept_candidates(self.workspace, scopes_of(e), e["value"], rows[p])
+                         for p in known if keys[p] and e["value"] is not None and rows[p]["value"] == e["value"]]
+                if keeps and keys[key] not in keeps:
                     problems[key] = "invalid_record"
                 return
-            covers[key] = set.intersection(*same) if same else set()
             if e["kind"] not in ("replace", "delete"):
                 return
             for p in parents[key]:
@@ -537,9 +642,9 @@ class Index:
                     there = other and self._here(other.ref, live) and int(p.split(":")[1]) < len(other.entries)
                     problems[key if there else p] = "invalid_record" if there else "missing_parent"
             real = [rows[p] for p in known if rows[p] is not VIRTUAL]
-            if any(p["scope"] != e["scope"] for p in real) or e["kind"] == "replace" and (
-                    len({(p.get("value"), p.get("valid_from"), p.get("valid_to"), p.get("topic", "")) for p in map(rows.get, known)}) > 1
-                    or any(p.get("value") is not None and p.get("candidate") != e.get("candidate") for p in real)):
+            if any(scopes_of(p) != scopes_of(e) for p in real) or e["kind"] == "replace" and (
+                    len({state_of(rows[p], "scopes" in e, self.workspace) for p in known}) > 1
+                    or any(p.get("value") is not None and candidates_of(self.workspace, p) != keys[key] for p in real)):
                 problems[key] = "invalid_record"
         stack = list(rows)
         while stack:  # parents first, without recursion; an ID covers its parents, so there are no cycles
@@ -551,22 +656,28 @@ class Index:
                 stack.pop()
                 if key not in covers:
                     visit(key)
+                    ordered.append(key)
 
         problems = {k: c for k, c in problems.items() if k not in settled}
         tips = rows.keys() - {p for ps in parents.values() for p in ps}
-        states = {state_of(rows[k]) for k in tips}
+        states = {state_of(rows[k], strict, self.workspace) for k in tips}
+        deleted_scopes = {scopes_of(rows[k]) for k in tips if rows[k].get("value") is None and rows[k] is not VIRTUAL}
         for k in tips:
             if rows[k].get("value") is not None:
-                problems.update(dict.fromkeys(blocks[rows[k].get("candidate")] - covers[k], "rejected"))
-        scopes = {e["scope"] for k in tips for e in ([rows[k]] if rows[k] is not VIRTUAL else
-                                                     [rows[p] for p in parents[k] if p in rows and rows[p] is not VIRTUAL])}
-        state = OPEN if problems or len(states) > 1 else next(iter(states), None)
-        return View(tips, problems, state, scopes, used, damage, affected_damage)
+                for c, covered in covers[k].items():
+                    problems.update(dict.fromkeys(blocks[c] - covered, "rejected"))
+        scopes = {scope for k in tips for e in ([rows[k]] if rows[k] is not VIRTUAL else
+                  [rows[p] for p in parents[k] if p in rows]) for scope in scopes_of(e)}
+        state = OPEN if problems or len(states) > 1 or strict and len(deleted_scopes) > 1 else next(iter(states), None)
+        tags = _replay_tags(rows, parents, ordered) if strict else ()
+        return View(tips, problems, state, scopes, used, damage, affected_damage, tags)
 
     def _settle(self, memory):
         rows = self.rows.get(memory, ())
         for values in self.values.values():
             values.pop(memory, None)
+        self.sources.pop(memory, None)
+        self.user_tags.pop(memory, None)
         self.trouble.pop(memory, None)
         self.damage.pop(memory, None)
         if not rows:
@@ -580,8 +691,32 @@ class Index:
             self.damage[memory] = damage
         if known.state != OPEN and known.state == active.state:
             if known.state:
-                last = max((self.items[tip.split(":")[0]] for tip in known.tips), key=lambda i: (i.created_at or "", not i.imported, i.ref))
-                self.values[known.state[0]][memory] = (known.state[1], known.state[4], (last.created_at or "", last.imported))
+                dates = [self.items[tip.split(":")[0]] for tip in known.tips]
+                if self.upgraded(memory):
+                    # Private metadata edits must not change the date used to rank this text.
+                    entries = {key: (e, item) for key, e, item in rows if item.ref in self.active}
+                    pending, dates, seen = list(active.tips), [], set()
+                    while pending:
+                        rev = pending.pop()
+                        if rev in seen:
+                            continue
+                        seen.add(rev)
+                        entry, item = entries[rev]
+                        parents = [p for p in entry.get("parents", ()) if p in entries
+                                   and state_of(entries[p][0]) and state_of(entries[p][0])[1:] == active.state[1:5]]
+                        if parents and "scopes" in entry:
+                            pending.extend(parents)
+                        else:
+                            dates.append(item)
+                last = max(dates, key=lambda i: (i.created_at or "", not i.imported, i.ref))
+                for scope in known.state[0]:
+                    self.values[scope][memory] = (known.state[1], known.state[4], (last.created_at or "", last.imported))
+                if active.tags:
+                    self.user_tags[memory] = active.tags[:MAX_USER_TAGS]
+                tips = known.tips | active.tips
+                sources = [e["source"] for key, e, _ in rows if key in tips and e.get("source")]
+                if sources:
+                    self.sources[memory] = sources
             return
         own = {i.ref for _, _, i in rows}
         if not known.damage and not own & (self.active | self.here | self.held):
@@ -599,17 +734,23 @@ class Index:
             try:
                 self._settle(memory)
             except Exception:  # a fault in this program must not cost more than the memory it concerns
-                self.trouble[memory] = ("internal_error",), (), {e["scope"] for _, e, _ in self.rows[memory]}
+                self.trouble[memory] = ("internal_error",), (), {s for _, e, _ in self.rows[memory] for s in scopes_of(e)}
         self.dirty.clear()
 
-    def answer(self, grants, *, scoped=False, topics=False):
+    def answer(self, grants, *, scoped=False, topics=False, scope_sets=False):
         """Rules 22 and 23. Reasons name no scope, file or tag."""
         if isinstance(grants, str):
             raise ValueError("grants must be a collection of scopes")
         self.settle()
         grants = set(grants)
-        values = {m: (scope, v, topic, saved) if topics else (scope, v) if scoped else v for scope in sorted(grants)
-                  for m, (v, topic, saved) in self.values.get(scope, {}).items()}
+        values = {}
+        for scope in sorted(grants):
+            for m, (v, topic, saved) in self.values.get(scope, {}).items():
+                if scope_sets and m in values:
+                    values[m][0].add(scope)
+                elif m not in values:
+                    label = {scope} if scope_sets else scope
+                    values[m] = (label, v, topic, saved) if topics else (label, v) if scoped or scope_sets else v
         reasons, notices = set(), set()
         for memory, (why, notes, scopes) in self.trouble.items():
             if grants & scopes or not scopes:
@@ -621,6 +762,8 @@ class Index:
                 p for rows in self.rows.values() for _, e, _ in rows if e["kind"] == "resolve" for p in e["parents"]}
             reasons |= {Reason(i.code) for r, i in self.flawed.items() if r not in placed and not self._declined(r, self.active)}
         if any(sum(n > 0 for n in parts.values()) < of and not self.deciding.get(("operation", o))
+               and any(grants.intersection(scopes_of(e)) for item in self.items.values()
+                       if item.operation and item.operation["id"] == o for e in item.entries)
                for o, (of, parts) in self.parts.items()):
             notices.add(Reason("partial_operation"))
         order = lambda r: (r.code, r.memory or "")
@@ -632,19 +775,29 @@ class Index:
         views = [self.view(memory), self.view(memory, self.active)]
         cites = set(extra) | adds | {k for v in views for k in v.tips | v.problems.keys()}
         rows = {k: e for k, e, _ in self.rows.get(memory, ())}
-        keeps = {rows[p]["candidate"] if rows[p]["scope"] == scope else candidate(self.workspace, scope, value)
-                 for p in cites & rows.keys() if "candidate" in rows[p] and rows[p]["value"] == value}
-        if candidate_id is not None and keeps and candidate_id not in keeps:
-            raise ValueError("the resolve must keep a cited candidate")
-        chosen = candidate_id if candidate_id is not None else min(keeps, default=None)
-        cites |= {k for k, _, i in self.deciding.get(("candidate", chosen), ())
+        scopes = (scope,) if isinstance(scope, str) else tuple(sorted(set(scope)))
+        keeps = {p: _kept_candidates(self.workspace, scopes, value, rows[p])
+                 for p in cites & rows.keys() if candidates_of(self.workspace, rows[p]) and rows[p]["value"] == value}
+        current = [keys for p, keys in keeps.items() if p in views[0].tips]
+        chosen = min(current or keeps.values(), key=lambda keys: tuple(sorted(keys.items()))) if keeps else {}
+        if value is not None and not keeps and len(scopes) > 1:
+            chosen = {s: candidate(self.workspace, s, value) for s in scopes}
+        if candidate_id is not None:
+            if not isinstance(candidate_id, str):
+                chosen = candidate_id
+            elif len(scopes) == 1:
+                chosen = {scopes[0]: candidate_id}
+            else:
+                raise ValueError("name a candidate for each scope")
+            if keeps and chosen not in keeps.values():
+                raise ValueError("the resolve must keep a cited candidate")
+        cites |= {k for c in chosen.values() for k, _, i in self.deciding.get(("candidate", c), ())
                   if self._here(i.ref, None) or self._here(i.ref, self.active)}
         if not rows:
             # A new memory has no view yet. Seed the resolve with damage that
             # would affect its first entry, so the trial can settle it.
             mine = {tag("memory", self.workspace, memory)}
-            if chosen:
-                mine.add(tag("candidate", self.workspace, chosen))
+            mine.update(tag("candidate", self.workspace, c) for c in chosen.values())
             cites |= {r for r, i in self.flawed.items()
                       if mine.intersection(i.tags) and not self._declined(r, self.active)}
-        return sorted(cites), chosen
+        return sorted(cites), chosen if len(scopes) != 1 else chosen.get(scopes[0])

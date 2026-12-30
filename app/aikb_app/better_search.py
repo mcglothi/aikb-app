@@ -21,13 +21,11 @@ def offer() -> int | None:
 
 
 def want(yes: bool) -> None:
-    config = platform_dirs.load_config()
-    if (config.get("search_model") == "wanted") == yes:
-        return
-    config.pop("search_model", None)
-    if yes:
-        config["search_model"] = "wanted"
-    platform_dirs.save_config(config)
+    with platform_dirs.edit_config() as config:
+        if yes:
+            config["search_model"] = "wanted"
+        else:
+            config.pop("search_model", None)
 
 
 def begin() -> None:

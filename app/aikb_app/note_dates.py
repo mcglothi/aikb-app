@@ -99,20 +99,24 @@ def _held(root: Path, commit: str) -> dict[bytes, str]:
     return held
 
 
-def _history(root: Path, commit: str = "HEAD", held: dict[bytes, str] | None = None) -> dict[tuple[str, str], Date]:
+def _history(root: Path, commit: str = "HEAD", held: dict[bytes, str] | None = None, *, stopped=lambda: False) -> dict[tuple[str, str], Date]:
     """{(path, text): when the path last got the text that it has in this commit}"""
     commit = (_git(root, "rev-parse", "--verify", "-q", commit + "^{commit}") or b"").decode().strip()
-    if not commit:
+    if not commit or stopped():
         return {}
     held = _held(root, commit) if held is None else dict(held)
     # -c also lists what a merge itself changed, such as a settled conflict. The names of the texts tell which change
     # counts: a merge may have dropped a newer one.
+    if stopped():
+        return {}
     out = _git(root, "-c", "log.showRoot=true", "log", "-z", "-c", "--relative", "--format=%x01%H %at %P", "--raw", "--no-abbrev", "--no-renames", commit)
     if out is None:
         raise OSError("Git did not read the history")
     dates: dict[tuple[str, str], Date] = {}
     when, first, text = 0, False, None
     for part in out.split(b"\0"):
+        if stopped():
+            return {}
         if text is not None:  # the path that belongs to the row before
             if held.get(part) == text:
                 del held[part]
@@ -244,6 +248,7 @@ class _Folder:
         self.read_at = 0.0
         self.reading: threading.Event | None = None
         self.again = False
+        self.paused = False
         self.held: dict[str, tuple[tuple, set[str]]] = {}  # path: (its size and times, what Git would call its bytes)
         self.tried: dict[str, tuple] = {}  # path: the size and times for which the history was read and had no answer
         self.kept: tuple[tuple | None, dict[tuple[str, str], Date]] = None, {}
@@ -262,6 +267,8 @@ class _Folder:
         """Read the history in the background if it may have changed. Returns what to wait for."""
         rests_on = _rests_on(self.root)
         with self.lock:
+            if self.paused:
+                return None
             if self.reading:
                 self.again |= force
                 return self.reading
@@ -275,17 +282,26 @@ class _Folder:
     def _read(self, done: threading.Event) -> None:
         while True:
             dates: dict[tuple[str, str], Date] = {}
+            cut_short = False
+
+            def stopped() -> bool:
+                nonlocal cut_short
+                cut_short = cut_short or self.paused  # stays so after a resume: what was read is not the whole history
+                return cut_short
+
             rests_on = _rests_on(self.root)
             with suppress(Exception):
-                if rests_on:
-                    dates = _history(self.root)
+                if rests_on and not stopped():
+                    dates = _history(self.root, stopped=stopped)
             with self.lock:
-                self.dates, self.rests_on, self.read_at = dates, rests_on, time.monotonic()
-                if not self.again:
+                if not stopped():
+                    self.dates, self.rests_on, self.read_at = dates, rests_on, time.monotonic()
+                if cut_short or not self.again:
+                    self.again = False
                     self.reading = None
+                    done.set()
                     break
                 self.again = False
-        done.set()
 
     def holds(self, path: str, info: os.stat_result) -> tuple[tuple, set[str]]:
         """This file's size and times, and what Git would call its bytes, with its line endings as they are and as Git may store them."""
@@ -309,6 +325,21 @@ _folders: dict[Path, _Folder] = {}
 
 def _folder(root: Path) -> _Folder:
     return _folders.setdefault(Path(root), _Folder(Path(root)))
+
+
+def pause(root: Path, wait: float) -> bool:
+    """Stop reading the history. The Git command that is running ends first. False: it had not ended in time."""
+    folder = _folder(root)
+    with folder.lock:
+        folder.paused = True
+        done = folder.reading
+    return done is None or done.wait(wait)
+
+
+def resume(root: Path) -> None:
+    folder = _folder(root)
+    with folder.lock:
+        folder.paused = False
 
 
 def warm(root: Path) -> None:

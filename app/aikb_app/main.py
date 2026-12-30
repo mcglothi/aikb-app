@@ -13,7 +13,10 @@ import json
 import platform
 import sys
 import threading
+from time import time_ns
 from pathlib import Path
+
+_PROCESS_STARTED = time_ns()
 
 from aikb_app import VERSION, connections, platform_dirs as pd
 
@@ -48,8 +51,10 @@ def candidate_workspaces() -> list[dict]:
 class WelcomeBridge:
     """First-run API: pick or create the workspace folder. No other filesystem access."""
 
-    def __init__(self, on_chosen):
+    def __init__(self, on_chosen, missing=None, *, explicit=None):
         self._on_chosen = on_chosen
+        self._missing = missing
+        self._explicit = explicit
         self._window = self._chosen = None
         self._once = threading.Lock()
         self._better_search = None  # nothing was offered
@@ -61,6 +66,7 @@ class WelcomeBridge:
     def info(self) -> dict:
         from aikb_app import better_search
         return {"version": VERSION, "default": str(pd.default_workspace()), "candidates": candidate_workspaces(),
+                "missing": pd.missing_workspace(self._missing) if self._missing else None,
                 "os": platform.system(), "git_available": pd.git_setup()["available"], "search_mb": better_search.offer()}
 
     def github_signin(self, step: str) -> dict:
@@ -126,17 +132,25 @@ class WelcomeBridge:
         grants = imported / ".aikb" / "grants.json"
         if grants.is_file():
             grants.unlink()
-        cfg = pd.load_config()
-        cfg["wsl_setup"] = {"mode": setup, "workspace": str(imported.resolve())}
-        pd.save_config(cfg)
+        with pd.edit_config() as cfg:
+            cfg["wsl_setup"] = {"mode": setup, "workspace": str(imported.resolve())}
         return self.use_workspace(str(imported))
 
     def choose_folder(self) -> dict:
         import webview
-        res = self._window.create_file_dialog(webview.FOLDER_DIALOG) if self._window else None
+        res = self._window.create_file_dialog(webview.FileDialog.FOLDER) if self._window else None
         if not res:
             return {"status": "cancelled"}
         return {"status": "ok", "path": res[0] if isinstance(res, (list, tuple)) else str(res)}
+
+    def retry_workspace(self) -> dict:
+        from aikb_app.folder_change import UnresolvedMove, recover_move
+        try:
+            recover_move(self._explicit)
+        except UnresolvedMove as exc:
+            return {"status": "error", "message": str(exc)}
+        path = self._explicit or pd.configured_workspace() or self._missing
+        return self.use_workspace(str(path))
 
     def use_workspace(self, path: str, create: bool = False) -> dict:
         p = Path(path).expanduser()
@@ -144,13 +158,18 @@ class WelcomeBridge:
         if problem:
             return {"status": "error", "message": problem}
         if not p.exists():
+            if self._missing and p.resolve() == self._missing.resolve():
+                return {"status": "error", "message": pd.missing_workspace(self._missing)}
             if not create:
                 return {"status": "error", "message": "That folder doesn't exist."}
             p.mkdir(parents=True)
         if not p.is_dir():
             return {"status": "error", "message": "That is not a folder."}
         from aikb_app import new_workspace
-        problem = new_workspace.prepare(p)
+        if self._missing and not create:
+            problem = None if new_workspace.can_reopen(p) else "Choose a folder that already holds your AIKB."
+        else:
+            problem = new_workspace.prepare(p)
         if problem:
             return {"status": "error", "message": problem}
         with self._once:  # a second click while this window closes must not open AIKB twice
@@ -158,7 +177,8 @@ class WelcomeBridge:
                 return {"status": "ok", "path": str(self._chosen)}
             self._chosen = p.resolve()
         try:
-            pd.remember_workspace(p)
+            from aikb_app.folder_change import choose_workspace
+            choose_workspace(p)
             if self._better_search is not None:
                 from aikb_app import better_search
                 better_search.want(self._better_search)
@@ -183,9 +203,8 @@ def gui(argv: list[str]) -> int:
         print(packages_command())
         return 3
     if args.reset_workspace:
-        cfg = pd.load_config()
-        cfg.pop("workspace", None)
-        pd.save_config(cfg)
+        with pd.edit_config() as cfg:
+            cfg.pop("workspace", None)
 
     if platform.system() == "Linux":
         from aikb_app.linux_runtime import check_linux_runtime, packages_command, packages_missing, tell_missing
@@ -195,29 +214,43 @@ def gui(argv: list[str]) -> int:
             if packages_missing(pre) and pre["display"]["available"] and not args.measure_ready:
                 tell_missing(packages_command())
             return 3
-    from aikb_app import better_search
+    from aikb_app import better_search, update_install
+    from aikb_app.folder_change import UnresolvedMove, recover_move
     from aikb_app.app import launch_desktop
     from aikb_app.backend import Aikb2PreviewBackend
+
+    update_result = None if args.measure_ready else update_install.finish()
 
     def make_backend(ws: Path) -> Aikb2PreviewBackend:
         if not args.measure_ready:
             better_search.begin()
-        backend = Aikb2PreviewBackend(ws, pd.staging_dir(), pd.state_dir())
+        backend = Aikb2PreviewBackend(ws, pd.staging_dir(), pd.state_dir(), create=False)
+        backend._update_result = update_result
+        backend._explicit_workspace = args.workspace is not None
         if not args.measure_ready:
             backend.start_history()
         return backend
 
-    ws = Path(args.workspace) if args.workspace else pd.configured_workspace()
-    if ws is not None:
+    explicit = Path(args.workspace).expanduser() if args.workspace else None
+    try:
+        recover_move(explicit)
+    except UnresolvedMove as exc:
+        ws, unresolved = exc.path, True
+    else:
+        ws, unresolved = explicit or pd.configured_workspace(), False
+    if not unresolved and ws is not None and ws.is_dir():
         problem = pd.workspace_problem(ws)
         if problem:
             print(f"Error: {problem}", file=sys.stderr)
             return 2
-        if ws.is_dir():
+        try:
             return launch_desktop(make_backend(ws), measure_ready=args.measure_ready)
+        except pd.MissingWorkspace:
+            pass  # The folder disappeared after the first check.
 
     # First run (or the saved folder is gone): show the welcome screen, then the app.
     import webview
+    from aikb_app import window_end
     from aikb_app.app import Aikb2JsBridge, _ui_path
 
     backends = []
@@ -231,9 +264,10 @@ def gui(argv: list[str]) -> int:
         welcome._window.destroy()
         return main_win
 
-    welcome = WelcomeBridge(on_chosen)
+    welcome = WelcomeBridge(on_chosen, missing=ws, explicit=explicit)
     welcome._window = webview.create_window("Welcome to AIKB", url=(Path(__file__).parent / "ui" / "welcome.html").as_uri(),
                                            js_api=welcome, width=820, height=760, background_color="#05080e")
+    window_end.let_go(welcome._window)
     welcome._window.events.closing += lambda *args: welcome.github_signin("cancel") and None
     kwargs = {"gui": "gtk"} if platform.system() == "Linux" else {}
     if not args.measure_ready:
@@ -269,11 +303,26 @@ def gui(argv: list[str]) -> int:
 def mcp(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="AIKB mcp")
     ap.add_argument("--assistant", required=True)
+    ap.add_argument("--wsl-place", default=None)
     ap.add_argument("--workspace", default=None)
     args = ap.parse_args(argv)
-    pd.fill_default_dirs(args)
+    from aikb_app.folder_change import recover_move
+    client = "assistant" if args.workspace is None else None
+    try:
+        recover_move(Path(args.workspace).expanduser() if args.workspace else None)
+        pd.fill_default_dirs(args)
+        pd.require_workspace(Path(args.workspace).expanduser())
+    except pd.MissingWorkspace as exc:
+        print(exc, file=sys.stderr)
+        return 2
     from aikb_app.m1.mcp_adapter import main as mcp_main
-    return mcp_main(["--workspace", args.workspace, "--staging", args.staging, "--assistant", args.assistant])
+    token = pd.workspace_client.set(client)
+    try:
+        from aikb_app import restart_hint
+        return mcp_main(["--workspace", args.workspace, "--staging", args.staging, "--assistant", args.assistant],
+                        tools_listed=lambda assistant: restart_hint.clear(args.wsl_place, assistant, started=_PROCESS_STARTED))
+    finally:
+        pd.workspace_client.reset(token)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -281,6 +330,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["--version"]:
         print(json.dumps({"app": "AIKB", "version": VERSION}))
         return 0
+    if sys.platform == "linux" and argv[:1] == ["--prepare-linux-update"] and len(argv) == 3:
+        from aikb_app.update_install import prepare_linux_update
+        return prepare_linux_update(*argv[1:])
     connections.use_system_certificates()
     if argv[:1] == ["--check-connection"]:
         print(json.dumps(connections.check()))

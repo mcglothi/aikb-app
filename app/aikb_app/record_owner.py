@@ -3,14 +3,14 @@ import re
 import sqlite3
 from functools import wraps
 
-from aikb_app import app_settings, first_steps, inbox, memory_store as memories, session_history
+from aikb_app import app_settings, first_steps, inbox, legacy_markdown as notes, memory_store as memories, platform_dirs, scope_names, session_history
 from aikb_app.m1.screening import INJECTION_PATTERNS, SECRET_PATTERNS
-from aikb_app.storage.records import SCOPE, TOPIC_ERROR, new_id
+from aikb_app.storage.records import SCOPE, TOPIC_ERROR, new_id, scopes_of
 from aikb_app.storage.ledger import HistoryLost
 
 
 def error_message(exc):
-    if isinstance(exc, memories.SaveUncertain):
+    if isinstance(exc, (memories.SaveUncertain, platform_dirs.WorkspaceChanged, scope_names.Said)):
         return str(exc)
     if isinstance(exc, memories.Unavailable):
         return memories.WORDS.get(str(exc), "Memory storage is unavailable.")
@@ -26,8 +26,15 @@ def error_message(exc):
         return "This memory has changed or is no longer available. Refresh and try again."
     if isinstance(exc, HistoryLost):
         return "Memory history needs repair."
-    if str(exc) in (TOPIC_ERROR, "Choose a topic for this memory."):
+    if str(exc) in (TOPIC_ERROR, "Choose a topic for this memory.", "The original is no longer there.",
+                    "This memory changed. Open it again.", "The note changed. Open the memory again.",
+                    "Assistant access changed. Preview the scope change again.",
+                    "A destination scope already has this text. Review the scopes before saving.",
+                    "A destination scope has rejected this text. Review the rejection before saving.",
+                    "Invalid tags", "Invalid scopes"):
         return str(exc)
+    if str(exc) == "a tag needs screening review":
+        return "That tag looks like a password, key or hidden instruction. Choose another one."
     if isinstance(exc, ValueError):
         return "This change is no longer available or cannot be applied. Refresh and try again."
     return "Memory storage could not be accessed. Check the folder and unfinished saves."
@@ -41,7 +48,10 @@ def owner_action(method):
     @wraps(method)
     def action(self, *args, **kwargs):
         if not self.workspace_dir.is_dir():
-            return {"status": "error", "message": memories.WORDS["records_folder_unavailable"]}
+            try:
+                platform_dirs.require_current(self.workspace_dir)
+            except platform_dirs.MissingWorkspace as exc:
+                return {"status": "error", "message": str(exc)}
         if not memories.is_format3(self.workspace_dir):
             return {"status": "error", "message": "This AIKB uses the older storage. Upgrade it first."}
         try:
@@ -112,24 +122,29 @@ def _held(texts, confirmed):
 
 class RecordOwner:
     @owner_action
-    def record_overview(self, query="", scope="", show_deleted=False, after=None, sort="newest"):
+    def record_overview(self, query="", scope="", show_deleted=False, after=None, sort="newest", tag=""):
         root = self.workspace_dir
         pending = memories.unfinished(root)
         for item in pending:
             item["message"] = memories.WORDS.get(item["why"], item["why"])
         try:
             proposals, new = inbox.review(self.m1)
-            overview = memories.owner_memories(root, query, scope, show_deleted, after, sort)
+            overview = memories.owner_memories(root, query, scope, show_deleted, after, sort, tag=tag)
+            names = scope_names.read(root)
+            own = scope_names.own(root)
+            # A scope taken off the list stays in the history; it only shows again when something is in it.
+            removed = {s for s, name in names.items() if name is None} - set(overview.get("used_scopes", ()))
             all_scopes = (
                 {"personal", "work"}
                 | set(overview.get("scopes", []))
                 | {m["scope"] for m in overview.get("memories", []) if m.get("scope")}
                 | {p["scope"] for p in proposals if not p.get("unreadable") and p.get("scope")}
+                | own
             )
             return dict(status="ok", unfinished=pending, inbox=proposals, new=new,
-                        readers=_readers_by_scope(self.m1, all_scopes),
+                        readers=_readers_by_scope(self.m1, all_scopes), scope_names={k: v for k, v in names.items() if v}, own_scopes=sorted(own),
                         git_remote=_local_git_remote_state(root), first_steps=first_steps.look(root), settings=app_settings.read(), history_kept=session_history.any_kept(), last_used=first_steps.last_used(root),
-                        **overview)
+                        **{**overview, "scopes": sorted({*overview.get("scopes", []), *own} - removed)})
         except OWNER_ERRORS as exc:
             return dict(status="error", message=error_message(exc), memories=[], rejections=[],
                         unfinished=pending, scopes=[], readers={}, total_memories=0,
@@ -137,16 +152,69 @@ class RecordOwner:
                         active_count=0, needs_review=0, next_page=None)
 
     @owner_action
-    def record_inbox_decide(self, pid, action, text=None, seen=None, confirmed=None, topic=None):
-        return inbox.decide(self.m1, pid, action, text, seen, confirmed, topic)
+    def record_inbox_decide(self, pid, action, text=None, seen=None, confirmed=None, topic=None, scopes=None, tags=None):
+        return inbox.decide(self.m1, pid, action, text, seen, confirmed, topic, scopes=scopes, tags=tags)
 
     @owner_action
     def record_inbox_decide_many(self, rows, action):
         return inbox.decide_many(self.m1, rows, action)
 
     @owner_action
-    def record_select_memories(self, query="", scope="", show_deleted=False):
-        return memories.select_memories(self.workspace_dir, query, scope, show_deleted)
+    def record_select_memories(self, query="", scope="", show_deleted=False, tag=""):
+        return memories.select_memories(self.workspace_dir, query, scope, show_deleted, tag=tag)
+
+    @owner_action
+    def record_set_tags(self, memory, expected, add=(), remove=()):
+        return memories.set_tags(self.workspace_dir, memory, expected, add=add, remove=remove)
+
+    @owner_action
+    def record_set_tags_many(self, rows, add=(), remove=()):
+        return memories.set_tags_many(self.workspace_dir, rows, add=add, remove=remove)
+
+    @owner_action
+    def record_edit_labels(self, rows, changes, confirmation=None, save=False):
+        allowed = {"scopes_add", "scopes_remove", "tags_add", "tags_remove"}
+        if not isinstance(changes, dict) or not set(changes) <= allowed:
+            raise ValueError("Invalid tags or scopes")
+        return memories.edit_labels(self.m1, rows, **changes, confirmation=confirmation, save=save is True)
+
+    def _known_scopes(self):
+        return {"personal", "work"} | memories.search_scopes(self.m1) - {notes.ROOT_SCOPE}
+
+    @owner_action
+    def scope_add(self, name):
+        with memories._open(self.workspace_dir, save=True):
+            pass  # finish an interrupted save first, and refuse during an upgrade
+        return dict(status="ok", scope=scope_names.add(self.workspace_dir, name, self._known_scopes()))
+
+    @owner_action
+    def scope_rename(self, scope, name):
+        scope_names.rename(self.workspace_dir, scope, name, self._known_scopes())
+        return dict(status="ok")
+
+    @owner_action
+    def scope_remove(self, scope):
+        rows = memories.select_memories(self.workspace_dir, scope=scope)
+        if rows["status"] != "ok" or rows["rows"]:
+            raise scope_names.Said("Move its memories to another scope first.")
+        scope_names.remove(self.workspace_dir, scope)
+        return dict(status="ok")
+
+    @owner_action
+    def record_preview_scopes(self, memory, expected, scopes):
+        return memories.preview_scopes(self.m1, memory, expected, scopes)
+
+    @owner_action
+    def record_preview_scopes_many(self, rows, scopes):
+        return memories.preview_scopes_many(self.m1, rows, scopes)
+
+    @owner_action
+    def record_set_scopes(self, memory, expected, scopes, confirmation):
+        return memories.set_scopes(self.m1, memory, expected, scopes, confirmation=confirmation)
+
+    @owner_action
+    def record_set_scopes_many(self, rows, scopes, confirmation):
+        return memories.set_scopes_many(self.m1, rows, scopes, confirmation=confirmation)
 
     @owner_action
     def record_delete_many(self, rows):
@@ -241,10 +309,9 @@ class RecordOwner:
         return dict(status="error" if failed else "ok", changes=changes)
 
     @owner_action
-    def record_add(self, text, scope, paste=False, confirmed=False, topic=None):
+    def record_add(self, text, scope=None, paste=False, confirmed=False, topic=None, scopes=None, tags=None):
         fields = memories.topic_fields(topic)
-        if not SCOPE.fullmatch(scope):
-            return dict(status="error", message="Invalid scope.")
+        scope = memories._scopes(scope if scopes is None else scopes)
         preview = self.record_screen(text, paste, topic)
         if preview["status"] != "ok":
             return preview
@@ -256,7 +323,9 @@ class RecordOwner:
                 changes.append(dict(message="Blocked or unconfirmed text was skipped."))
                 continue
             try:
-                result = memories.add(self.workspace_dir, scope, line, with_revision=True, **fields)
+                result = memories.add(self.workspace_dir, scope, line, with_revision=True, tags=tags, **fields)
+            except platform_dirs.WorkspaceChanged:
+                raise
             except OWNER_ERRORS as exc:
                 failed = True
                 changes.append(dict(message=error_message(exc)))
@@ -282,6 +351,17 @@ class RecordOwner:
         return dict(status="ok", changes=[dict(message=f"Changed {before} to {text}" if before != text else "Saved changes", memory=mid, revision=revision)])
 
     @owner_action
+    def record_confirm_source(self, memory, expected, revision):
+        detail = memories.details(self.workspace_dir, memory)
+        if not detail or detail["value"] is None or detail["tips"] != expected:
+            raise ValueError("This memory changed. Open it again.")
+        held = _held([(detail["value"], detail["topic"])], True)
+        if held:
+            return held
+        revision = memories.confirm_source(self.workspace_dir, memory, expected, revision)
+        return dict(status="ok", changes=[dict(message="Saved", memory=memory, revision=revision)])
+
+    @owner_action
     def record_choices(self, memory):
         """What each side of a conflict says. A side without text deleted the memory."""
         detail = memories.details(self.workspace_dir, memory)
@@ -291,25 +371,37 @@ class RecordOwner:
         for h in sorted((h for h in detail["history"] if h["revision"] in detail["tips"]),
                         key=lambda h: h["record"].get("created_at") or "", reverse=True):
             choice = dict(topic=h["entry"].get("topic", ""), text=h["entry"].get("value"), scope=h["entry"].get("scope"), date=h["record"].get("created_at"))
-            if all((c["text"], c["scope"], c["topic"]) != (choice["text"], choice["scope"], choice["topic"]) for c in choices):
+            scopes = scopes_of(h["entry"])
+            if len(scopes) > 1:
+                choice.update(scope=scopes[0], scopes=list(scopes))
+            if all((c["text"], scopes_of(c), c["topic"]) != (choice["text"], scopes, choice["topic"]) for c in choices):
                 choices.append(choice)
         return dict(status="ok", choices=choices, tips=detail["tips"])
 
     @owner_action
-    def record_settle(self, memory, text, scope, expected, confirmed=False, topic=None):
+    def record_preview_settle(self, memory, text, scope, expected, confirmed=False, topic=None):
+        return self.record_settle(memory, text, scope, expected, confirmed, topic, preview=True)
+
+    @owner_action
+    def record_settle(self, memory, text, scope, expected, confirmed=False, topic=None,
+                      confirmation=None, *, preview=False):
         choices = self.record_choices(memory)
         if choices["status"] != "ok":
             return choices
-        text = text.strip() if (text, scope) not in {(c["text"], c["scope"]) for c in choices["choices"]} else text
+        scopes = tuple(memories._scopes(scope))
+        text = text.strip() if (text, scopes) not in {(c["text"], scopes_of(c)) for c in choices["choices"]} else text
         if topic is None:
-            labels = {c["topic"] for c in choices["choices"] if (c["text"], c["scope"]) == (text, scope)}
+            labels = {c["topic"] for c in choices["choices"] if (c["text"], scopes_of(c)) == (text, scopes)}
             if len(labels) > 1:
                 raise ValueError("Choose a topic for this memory.")
             topic = next(iter(labels), "")
         held = _held([(text, topic)], confirmed)
         if held:
             return held
-        memories.settle(self.workspace_dir, memory, text, scope, expected=expected, topic=topic)
+        result = memories.settle(self.workspace_dir, memory, text, scope, expected=expected, topic=topic,
+                                 service=self.m1, preview=preview, confirmation=confirmation)
+        if isinstance(result, dict):
+            return result
         return dict(status="ok", changes=[dict(message=f"Kept {text}", memory=memory)])
 
     @owner_action
@@ -323,7 +415,7 @@ class RecordOwner:
 
     @owner_action
     def record_preview_undo(self, revision):
-        preview = memories.preview_undo(self.workspace_dir, revision)
+        preview = memories.preview_undo(self.workspace_dir, revision, service=self.m1)
         texts, topics, back = preview.get("affected") or {}, preview.get("affected_topics") or {}, []
         for memory in {*texts, *topics}:
             now = memories.details(self.workspace_dir, memory) or {}
@@ -340,7 +432,7 @@ class RecordOwner:
         preview = self.record_preview_undo(revision)  # the window asked first if this brings back what looks like a password
         if preview["status"] == "blocked" or "warning" in preview and confirmation is None:
             return dict(preview, status="blocked" if preview["status"] == "blocked" else "confirmation_required")
-        return memories.undo(self.workspace_dir, revision, confirmation=confirmation)
+        return memories.undo(self.workspace_dir, revision, confirmation=confirmation, service=self.m1)
 
     @owner_action
     def record_retry(self, pending_id, confirmed=False):

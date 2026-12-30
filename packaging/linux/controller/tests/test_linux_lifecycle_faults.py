@@ -227,3 +227,13 @@ def test_install_rerun_with_unreadable_bundle_refuses(inst):
     out = json.loads(res.stdout)
     assert res.returncode == 2 and out["status"] == "error", out
     assert "Traceback" not in res.stderr
+
+
+def test_a_damaged_app_refuses_the_update_but_can_be_repaired_and_updated(inst):
+    inst.run("install", "1")
+    (inst.prefix / "current" / "fixtures.json").write_text("damaged")
+    inst.run("update", "2", rc=1)
+    assert leftovers(inst) == [] and not (inst.prefix / "previous").exists()
+    assert inst.run("repair", "1")["status"] == "ok"
+    inst.run("update", "2")
+    assert inst.version() == "2"

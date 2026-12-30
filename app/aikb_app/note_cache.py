@@ -27,6 +27,9 @@ MAX_CHARACTERS = 200_000_000
 MAX_ENTRIES = 100_000
 
 
+DETAILS_TELL = os.name != "nt"  # whether a changed file always has another signature
+
+
 def signature(info: os.stat_result) -> tuple[int, ...]:
     """Changes when the file does. Elsewhere than Windows it includes the change time, which no
     program can set, and the file's identity. Windows listings have neither."""
@@ -100,13 +103,13 @@ class Reader:
             return bool(known and known[0] == found and file not in due)
 
     def get(self, group: Any, file: Path, found: tuple[int, ...], read: Callable[[], tuple[int, Any]], *,
-            due: set[Path], fresh: set[Path] | None = None) -> Any:
+            due: set[Path], fresh: set[Path] | None = None, usable=None) -> Any:
         """The value for `file`, reading it only if needed. `read` returns its size in characters and the value."""
         # Serialize reads of the same file, while unrelated file opens can overlap.
         with self.read_locks[hash((group, file)) % len(self.read_locks)]:
             with self.lock:
                 known = self.groups.get(group, {}).get(file)
-                if known and known[0] == found and file not in due:
+                if known and known[0] == found and file not in due and (usable is None or usable(known[3])):
                     return known[3]
             # The signature was taken before reading. If the file changes meanwhile, the next one differs.
             unsettled = abs(time.time_ns() - found[1]) < SETTLE_NS

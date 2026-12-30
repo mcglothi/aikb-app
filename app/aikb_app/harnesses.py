@@ -20,7 +20,7 @@ import tempfile
 import threading
 import tomllib
 
-from aikb_app import archive, platform_dirs
+from aikb_app import archive, platform_dirs, restart_hint
 from aikb_app.m1.mcp_adapter import validate_assistant_id
 
 NAME = "aikb"
@@ -133,14 +133,29 @@ class Computer:
     def exists(self, h):
         return self.file(h).exists() or h.file.startswith("{config}/") and self.file(h).parent.is_dir()
 
-    def read(self, h):
-        return _read(self.file(h))
+    def read(self, h, limit=None):
+        path = self.file(h)
+        if limit is None:
+            return _read(path)
+        try:
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise ValueError
+            with path.open("rb") as file:
+                return file.read(limit + 1)
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise ValueError from None
+            return None
 
     def save(self, h, raw, new):
         _save(self.file(h), raw, new)
 
     def command(self, assistant):
         return platform_dirs.mcp_command(assistant)
+
+    def before(self, assistant):
+        """An older command that is still good."""
+        return None
 
     def start(self, command):
         """How to start a command there from here."""
@@ -238,7 +253,9 @@ def _command(entry):
 
 
 def _ours(entry, assistant):
-    return (_command(entry) or [])[-3:] == ["mcp", "--assistant", assistant]
+    command = _command(entry) or []
+    return command[-2:] == ["--assistant", assistant] and (
+        command[-3:-2] == ["mcp"] or command[-5:-3] == ["mcp", "--wsl-place"])
 
 
 def _read(path):
@@ -258,7 +275,10 @@ def _look(h, computer, command):
     if entry is None:
         return "ready", raw, None
     on = entry.get("enabled", True) if isinstance(entry, dict) else True
-    return ("connected" if _command(entry) == command and on else "different"), raw, entry
+    actual = _command(entry)
+    previous = computer.before(h.id)
+    matches = actual == command or (previous is not None and actual == previous)
+    return ("connected" if command and matches and on else "different"), raw, entry
 
 
 def _old_search(h, raw, computer):
@@ -299,8 +319,11 @@ def listing(computer):
     for h in computer.known():
         here = installed(h, computer)
         command = computer.command(h.id)
-        state, raw, _ = _look(h, computer, command) if here else ("not_found", b"", None)
-        result.append(dict(old_search=_old_search(h, raw, computer) if raw else None, id=h.id, name=h.name, note=h.note, state=state, can_connect=here and state != "unreadable" and bool(h.edit or h.add and computer.program(h))))
+        state, raw, entry = _look(h, computer, command) if here else ("not_found", b"", None)
+        result.append(dict(id=h.id, name=h.name, note=h.note, state=state,
+                           old_search=_old_search(h, raw, computer) if raw else None,
+                           reconnect=state == "connected" and _command(entry) != command,
+                           can_connect=here and state != "unreadable" and bool(h.edit or h.add and computer.program(h))))
     return result
 
 
@@ -312,7 +335,8 @@ def preview(harness_id, computer):
     auto = state != "unreadable" and bool(h.edit or h.add and computer.program(h)) and not platform_dirs.mac_translocated()
     how = "" if not auto else " ".join([h.program, *h.add]) if h.add else "AIKB adds this entry to the file."
     return dict(status="ok", id=h.id, name=h.name, state=state, file=str(computer.file(h)), snippet=snippet(h, command), how=how, note=h.note,
-                can_connect=auto, replaces=state == "different", foreign=entry is not None and not _ours(entry, h.id),
+                can_connect=auto, replaces=state == "different", reconnect=state == "connected" and _command(entry) != command,
+                foreign=entry is not None and not _ours(entry, h.id),
                 token=_token(h, raw, command, computer) if auto else "",
                 message="Move AIKB to your Applications folder first, then open it again." if platform_dirs.mac_translocated() else "")
 
@@ -342,10 +366,11 @@ def _keep_copy(h, raw, computer):
     archive.retry_io(os.replace, temp, folder / (h.id + computer.tag + Path(h.file).suffix))
 
 
-def _save(path, raw, new):
+def _save(path, raw, new, *, make_parent=True):
     """Put new bytes in place of raw, all or nothing, if the file still holds raw."""
     path = path.resolve() if path.is_symlink() else path
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if make_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".aikb-")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -366,11 +391,24 @@ def _edit(h, computer, raw, change):
     """Change AIKB's entry in a JSON file. The other settings keep their values, order, indent and line ends."""
     data = _settings(h, raw)[0]
     change(data.setdefault(h.key, {}))
+    _save_json(h, computer, raw, data)
+
+
+def _save_json(h, computer, raw, data, *, limit=None):
     text = raw.decode("utf-8")
-    lines = [line for line in text.splitlines()[1:] if line.strip()]
-    first = lines[0][:len(lines[0]) - len(lines[0].lstrip())] if lines else ""
+    lines = [line for line in text.split("\n")[1:] if line.strip()]
+    first = lines[0][:len(lines[0]) - len(lines[0].lstrip(" \t"))] if lines else ""
     new = json.dumps(data, indent=first or 2, ensure_ascii=False) + ("\n" if text.endswith("\n") or not text else "")
-    computer.save(h, raw, new.replace("\n", "\r\n" if "\r\n" in text else "\n").encode("utf-8"))
+    new = new.replace("\n", "\r\n" if "\r\n" in text else "\n").encode("utf-8")
+    if limit is not None and len(new) > limit:
+        raise Refused("That file is too large for AIKB to change.")
+    try:
+        matches = json.loads(new, parse_constant=_exact) == data
+    except (ValueError, RecursionError):
+        matches = False
+    if not matches:
+        raise Refused("AIKB could not verify the new JSON settings.")
+    computer.save(h, raw, new)
 
 
 def connect(harness_id, token, computer):
@@ -379,7 +417,7 @@ def connect(harness_id, token, computer):
     if platform_dirs.mac_translocated():
         raise Refused("Move AIKB to your Applications folder first, then open it again.")
     state, raw, entry = _look(h, computer, command)
-    if state == "connected":
+    if state == "connected" and _command(entry) == command:
         return dict(status="ok", message=f"{h.name} is connected already.")
     if state == "unreadable" or not (h.edit or h.add):
         raise Refused(f"AIKB cannot change these settings safely. Copy them into {h.name} yourself.")
@@ -388,7 +426,9 @@ def connect(harness_id, token, computer):
     _keep_copy(h, raw, computer)
     if h.add:
         computer.run(h, [*h.add, *command])
-        if entry is not None and _look(h, computer, command)[0] != "connected":  # some refuse to add a name twice
+        saved, _, actual = _look(h, computer, command)
+        if entry is not None and (saved != "connected" or _command(actual) != command):
+            # Some apps refuse to add the same name twice.
             computer.run(h, h.remove)
             left = computer.read(h)
             computer.run(h, [*h.add, *command])
@@ -396,8 +436,10 @@ def connect(harness_id, token, computer):
                 _put_back(h, computer, left, raw)
     else:
         _edit(h, computer, raw, lambda servers: servers.update({NAME: _entry(h, command)}))
-    if _look(h, computer, command)[0] != "connected":  # the file decides, not what the command said
+    saved, _, actual = _look(h, computer, command)
+    if saved != "connected" or _command(actual) != command:
         raise Refused(f"{h.name} did not save the connection. Copy the settings into it yourself.")
+    restart_hint.changed(computer, h.id)
     return dict(status="ok", message=f"Added to {h.name}. Restart {h.name} to load it.")
 
 
@@ -449,6 +491,7 @@ def remove_old_search(harness_id, shown, computer):
         _edit(h, computer, raw, lambda servers: servers.pop(name))
     if _old_search(h, computer.read(h), computer) == name:
         raise Refused(f"{h.name} did not remove it. Remove {name} in {h.name}.")
+    restart_hint.changed(computer, h.id)
     return dict(status="ok", message=f"Removed the 1.x search from {h.name}. Restart {h.name}.")
 
 
@@ -492,7 +535,7 @@ def _action(method):
     def action(self, *args):
         try:
             return method(self, *args)
-        except Refused as no:
+        except (Refused, platform_dirs.WorkspaceChanged) as no:
             return dict(status="error", message=str(no))
         except (OSError, ValueError):  # no details: they could quote the file
             return dict(status="error", message="AIKB could not read or change these settings. Nothing else was touched.")
@@ -518,34 +561,102 @@ class HarnessOwner:
 
     @_action
     def harness_list(self, place=None):
-        from aikb_app import always_line
+        from aikb_app import always_line, tool_permission
         computer = self._computer(place)
         rows = listing(computer)
         for row in rows:
             row["line"] = always_line.look(row["id"], computer) if row["state"] == "connected" else None
+            if row["id"] in tool_permission.SETTINGS and row["state"] == "connected":
+                row["permission"] = tool_permission.look(row["id"], computer)
         return dict(status="ok", harnesses=rows)
 
     @_action
+    def harness_permission(self, wanted, token, place=None):
+        from aikb_app import tool_permission
+        computer = self._computer(place)
+        if isinstance(wanted, list):
+            results = [self.harness_permission(dict(id=row["id"], enable=True), row["token"], place)
+                       for row in wanted]
+            return dict(status="ok" if all(row["status"] == "ok" for row in results) else "error",
+                        message=" ".join(row["message"] for row in results), results=results)
+        app = wanted["id"]
+        try:
+            return tool_permission.change(app, computer, wanted["enable"], token)
+        except Refused as error:
+            return dict(status="error", message=f'{_known(app).name}: {error}')
+        except tool_permission.ERRORS:
+            return dict(status="error", message=f"AIKB could not save the permission in {_known(app).name}'s settings.")
+
+    @_action
+    def restart_hints(self):
+        rows = restart_hint.waiting()
+        return dict(status="ok", waiting=[dict(row, name=BY_ID[row["id"]].name, since=str(row["since"]))
+                                         for row in rows if row.get("id") in BY_ID])
+
+    @_action
+    def restart_dismiss(self, rows):
+        for row in rows:
+            if row["id"] in BY_ID:
+                restart_hint.clear(row.get("place"), row["id"], since=int(row["since"]))
+        return self.restart_hints()
+
+    @_action
     def harness_preview(self, harness_id, place=None):
-        return preview(harness_id, self._computer(place))
+        from aikb_app import always_line, tool_permission
+        computer = self._computer(place)
+        result = preview(harness_id, computer)
+        if result["can_connect"] and harness_id in tool_permission.SETTINGS:
+            result["permission"] = tool_permission.look(harness_id, computer)
+        if result["can_connect"] and _known(harness_id).needs_line:
+            line = always_line.look(harness_id, computer)
+            if line and line["state"] == "missing":
+                result["line"] = line
+        return result
 
     @_action
     def harness_connect(self, harness_id, token, place=None):
-        from aikb_app import own_words
+        from aikb_app import own_words, tool_permission
         computer = self._computer(place)
+        selection = token.get("permission") if isinstance(token, dict) else None
+        defer = isinstance(token, dict) and token.get("defer_permission", False)
+        if isinstance(token, dict):
+            token = token["connection"]
+        try:
+            before = tool_permission.before_connect(harness_id, computer, selection)
+        except (*tool_permission.ERRORS, Refused):
+            before = None
         res = connect(harness_id, token, computer)
-        return dict(res, message=res["message"] + own_words.after_connect(harness_id, computer, getattr(self, "workspace_dir", None)))
+        permission, pending = tool_permission.after_connect(harness_id, computer, selection, before, defer=defer)
+        words = own_words.after_connect(harness_id, computer, getattr(self, "workspace_dir", None), quiet=defer)
+        if defer:
+            return dict(res, permission_token=pending, permission_failed=bool(permission.strip()),
+                        permission_message=permission.strip(),
+                        words_failed=bool(words.strip()))
+        return dict(res, message=res["message"] + permission + words)
 
     @_action
     def harness_disconnect(self, harness_id, place=None):
-        from aikb_app import always_line, own_words
+        from aikb_app import always_line, own_words, tool_permission
         computer = self._computer(place)
+        had_permission = (harness_id in tool_permission.SAME_FILE
+                          and tool_permission.look(harness_id, computer).get("removable"))
         res = disconnect(harness_id, computer)
         if res["status"] != "ok":
             return res
         workspace = getattr(self, "workspace_dir", None)
-        return dict(res, message=res["message"] + always_line.after_disconnect(harness_id, computer, workspace)
-                    + own_words.after_disconnect(harness_id, computer, workspace))
+        message = res["message"] + always_line.after_disconnect(harness_id, computer, workspace)
+        message += own_words.after_disconnect(harness_id, computer, workspace)
+        message += tool_permission.after_disconnect(harness_id, computer, had_permission)
+        restart_hint.clear(place, harness_id)
+        h = _known(harness_id)
+        words = own_words._place(h)
+        with suppress(OSError, ValueError, Refused):
+            shared = {other.id for other in own_words._sharing(h, computer)} if words else set()
+            for other in computer.known():
+                same_line = h.line and other.id != h.id and other.line == h.line
+                if (same_line or other.id in shared) and _look(other, computer, computer.command(other.id))[0] != "connected":
+                    restart_hint.clear(place, other.id)
+        return dict(res, message=message)
 
     @_action
     def harness_line(self, harness_id, wanted, place=None):

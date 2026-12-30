@@ -39,6 +39,7 @@ class WslComputer:
     """Answers the same questions as harnesses.Computer."""
 
     def __init__(self, distro, starter=None):
+        self.place = distro
         self.tag = "-wsl-" + re.sub(r"[^A-Za-z0-9.-]", "_", distro)
         self.starter = starter or ["wsl.exe", "-d", distro, "-e"]
         self.about, self.programs, self.exe = {}, {}, None
@@ -110,12 +111,16 @@ printf '%s\\n' "$said\""""
     def exists(self, h):
         return self._sh(f"[ -e {shlex.quote(str(self.file(h)))} ]\n")[0] == 0
 
-    def read(self, h):
+    def read(self, h, limit=None):
         file = shlex.quote(str(self.file(h)))
-        code, out = self._sh(f"[ -e {file} ] || exit {MISSING}\ncat {file}\n")
+        if limit is not None:
+            code, out = self._sh(f"[ -e {file} ] || {{ [ ! -L {file} ] && exit {MISSING}; exit 1; }}\n"
+                                 f"[ -f {file} ] || exit 1\nhead -c {limit + 1} {file}\n")
+        else:
+            code, out = self._sh(f"[ -e {file} ] || exit {MISSING}\ncat {file}\n")
         if code not in (0, MISSING):
             raise OSError("cannot read")
-        return out if code == 0 else b""
+        return out if code == 0 else None if limit is not None else b""
 
     def save(self, h, raw, new):
         """Put new bytes in place of raw, all or nothing, if the file still holds raw. In one go, so nothing comes between."""
@@ -150,6 +155,10 @@ mv -f "$t" "$f"
 
     def command(self, assistant):
         self._ask()
+        return [self.exe, *platform_dirs.mcp_command(assistant)[1:-2], "--wsl-place", self.place, "--assistant", assistant]
+
+    def before(self, assistant):
+        """What AIKB wrote until 2.0.0-rc.3. It works the same, so nobody has to connect again."""
         return [self.exe, *platform_dirs.mcp_command(assistant)[1:]]
 
     def start(self, command):

@@ -22,7 +22,7 @@ Also:
 - **With Sync, your repository's host can read what you sync:** notes, memories, messages and progress reports. So can everyone who has access to the repository.
 - **Sync uploads your Git history as it is.** AIKB checks what it adds, but it doesn't scan older commits. A password you committed earlier goes along. Files over 2 MB aren't checked for passwords.
 - **What an assistant reads goes to its AI company,** unless you run the model yourself.
-- **The Windows and Linux packages aren't signed.** The Mac app is signed and checked by Apple. Compare the checksums on the release page.
+- **Windows and Linux don't recognize the packages as signed.** The Mac app is signed and checked by Apple. For a first install on Windows or Linux, compare the checksums on the release page.
 
 ## What AIKB does
 
@@ -30,10 +30,11 @@ Also:
 - When you type text that looks like a password or key, it asks before saving. The same text from an assistant is refused. You can change this in Settings, or turn the check off.
 - Before an upload it asks the host whether the repository is private. If it can't tell, it doesn't upload. If an organization owns the repository, it asks you first, because all its members may be able to read it. It doesn't list who has access.
 - It keeps the access list out of new Git commits, and refuses to sync while Git tracks that file.
+- When you click Update now, it checks the new version before installing it. On a Mac, it must carry my Apple signature and be accepted by macOS. On Windows and Linux, the list of checksums must carry my signature, and the download must match it. The public key is in `update_sign.py`. The Fedora package and some Mac installs send you to the download page instead.
 - It checks the search download against a checksum in the source.
 - It collects no usage data. It connects to:
   - your Git host, when you use Sync, sign in, or set up a repository
-  - GitHub, when you bring your AIKB to a second computer (it looks through your repositories for one that holds an AIKB), check for updates, or test the connection
+  - GitHub, when you bring your AIKB to a second computer (it looks through your repositories for one that holds an AIKB), check for or install updates, or test the connection
   - Hugging Face, when you download the search model
 - The feedback button opens a form on GitHub in your browser. The address holds your AIKB version, system version and type of processor, and you decide whether to send it.
 - A support file, which you make yourself, lists your assistants and what they may see.

@@ -2,7 +2,7 @@
 import subprocess
 from pathlib import Path
 
-from aikb_app import device_grants, filelock, first_steps, memory_store, record_sync, upgrade_owner
+from aikb_app import device_grants, filelock, first_steps, legacy_markdown, memory_store, record_sync, upgrade_owner
 
 WORDS = {
     "other_files": "This folder holds other files. Choose an empty folder for a new AIKB, or the folder of an AIKB you already have.",
@@ -25,6 +25,22 @@ def is_empty(folder):
 
 def is_aikb(folder):
     return ((Path(folder) / ".aikb/workspace.json").is_file() or memory_store.is_format3(folder) or upgrade_owner.starts_with_upgrade(folder))
+
+
+def can_reopen(folder):
+    """Recovery only opens recognized workspaces. It never tries to initialize one."""
+    marker = folder / ".aikb" / "workspace.json"
+    try:
+        meta = first_steps._read(marker)
+        if marker.exists() and not meta:
+            return False
+        if meta.get("format_version") == 3:
+            return bool(memory_store._workspace_id(folder))
+        if meta.get("format_version") == 2:
+            return bool(meta.get("workspace_id")) and isinstance(meta["workspace_id"], str)
+        return legacy_markdown.requires_upgrade(folder, meta)
+    except (OSError, ValueError):
+        return False
 
 
 def start_git(folder):

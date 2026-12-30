@@ -36,7 +36,7 @@ OutputBaseFilename=AIKB-Setup-{#AppVersion}
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 UsePreviousAppDir=yes
-CloseApplications=yes
+CloseApplications=force
 RestartApplications=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -57,13 +57,20 @@ Source: "{#BUNDLE_WEBVIEW2}"; DestDir: "{tmp}"; DestName: "wv2setup.exe"; Flags:
 #endif
 
 ; ignoreversion + recursesubdirs: repair rewrites every app file.
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; The programs come last: an assistant that connects again must not start a half-installed AIKB and lock its files.
+Source: "{#SourceDir}\*"; Excludes: "\AIKB.exe,\aikb-cli.exe"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\AIKB.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\aikb-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 ; An interrupted setup can leave Inno's own partially written temp files.
 Type: files; Name: "{app}\is-*.tmp"
 
 [UninstallDelete]
+Type: files; Name: "{app}\AIKB.exe.old"
+Type: files; Name: "{app}\aikb-cli.exe.old"
+Type: filesandordirs; Name: "{app}\_internal.old"
+Type: filesandordirs; Name: "{app}\git.old"
 Type: files; Name: "{app}\is-*.tmp"
 Type: dirifempty; Name: "{app}\_internal"
 Type: dirifempty; Name: "{app}"
@@ -79,7 +86,155 @@ Filename: "{app}\AIKB.exe"; Description: "Open AIKB"; Flags: nowait postinstall 
 [Code]
 const
   UninstKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppIdStr}_is1';
+  Synchronize = $00100000;
   WV2Key = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{#WV2Client}';
+
+{ "Update now" in AIKB starts this setup with /AIKBRESULT, /AIKBAPP and /AIKBPID. }
+var
+  UpdateResult: String;
+  Moved: String;  { names that this setup moved aside, each between slashes }
+  UpdateDone, UpdateReopen, Aside: Boolean;
+
+function OpenProcess(Access: DWORD; Inherit: BOOL; Pid: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function WaitForAikb(): Boolean;
+var Handle: THandle; Started: String;
+begin
+  Result := True;
+  UpdateResult := ExpandConstant('{param:AIKBRESULT|}');
+  if UpdateResult = '' then Exit;
+  Started := ExpandConstant('{param:AIKBSTARTED|}');
+  Handle := OpenProcess(Synchronize, False, StrToIntDef(ExpandConstant('{param:AIKBPID|0}'), 0));
+  if not FileExists(Started + '.cancelled') then SaveStringToFile(Started, 'started', False);
+  if (Handle <> 0) and not FileExists(Started + '.cancelled') then begin
+    Result := WaitForSingleObject(Handle, 60000) = 0;
+    CloseHandle(Handle);
+  end;
+  { AIKB leaves this file when it stopped waiting for this setup, which may have started very late. }
+  if FileExists(Started + '.cancelled') then begin
+    UpdateResult := '';
+    Result := False;
+  end;
+  UpdateReopen := Result;
+  if not Result then Log('AIKB update: AIKB did not close or did not wait');
+end;
+
+{ Without its programs nothing can start AIKB while its files are replaced. Windows can rename a running program. }
+procedure MoveAside(Name: String);
+var Path: String;
+begin
+  Path := ExpandConstant('{app}\') + Name;
+  DeleteFile(Path + '.old');
+  if FileExists(Path) then
+    if RenameFile(Path, Path + '.old') then Moved := Moved + '/' + Name + '/'
+    else Log('AIKB: could not move aside ' + Name);
+end;
+
+procedure PutBack(Name: String);
+var Path: String;
+begin
+  Path := ExpandConstant('{app}\') + Name;
+  if not UpdateDone and (Pos('/' + Name + '/', Moved) > 0) then begin
+    DeleteFile(Path);
+    RenameFile(Path + '.old', Path);
+  end;
+  DeleteFile(Path + '.old');
+end;
+
+{ Close what runs from AIKB's folder: assistants' connections, and an open window. Only asks at first. }
+procedure CloseOurs(Force: Boolean);
+var Locator, Services, List, One: Variant; I, Code: Integer; Args, Path: String;
+begin
+  if WizardForm.PreparingNoRadio.Visible and WizardForm.PreparingNoRadio.Checked then Exit;  { "Do not close" }
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Services := Locator.ConnectServer('.', 'root\cimv2');
+    List := Services.ExecQuery('SELECT Handle, ExecutablePath FROM Win32_Process WHERE ExecutablePath IS NOT NULL');
+    for I := 0 to List.Count - 1 do begin
+      One := List.ItemIndex(I);
+      Path := One.ExecutablePath;
+      if Pos(Lowercase(ExpandConstant('{app}\')), Lowercase(Path)) = 1 then begin
+        Args := One.Handle;
+        Args := '/PID ' + Args;
+        if Force then Args := '/F ' + Args;
+        Exec(ExpandConstant('{sys}\taskkill.exe'), Args, '', SW_HIDE, ewWaitUntilTerminated, Code);
+        Log('AIKB: close ' + Path + ' ' + Args + ': ' + IntToStr(Code));
+      end;
+    end;
+  except
+    Log('AIKB: could not look for running programs: ' + GetExceptionMessage);
+  end;
+end;
+
+{ A folder with an open file cannot be renamed. Then nothing has changed yet, and the setup stops. This has to
+  happen in CurStepChanged(ssInstall): only there does Abort stop a setup. }
+procedure MoveFolderAside(Name: String);
+var Path: String; Tries: Integer;
+begin
+  Path := ExpandConstant('{app}\') + Name;
+  if not DirExists(Path) then Exit;
+  for Tries := 1 to 24 do begin
+    DelTree(Path + '.old', True, True, True);  { an earlier setup may have left it }
+    if not DirExists(Path + '.old') and RenameFile(Path, Path + '.old') then begin
+      Moved := Moved + '/' + Name + '/';
+      Exit;
+    end;
+    if (Tries = 1) or (Tries mod 4 = 0) then CloseOurs(Tries > 1);
+    Sleep(500);
+  end;
+  Log('AIKB: could not move aside ' + Name + '; nothing was changed');
+  SuppressibleMsgBox('Another program is using AIKB''s files, so AIKB was not changed.' + #13#10#13#10 +
+    'Close your assistants and terminals, then run this setup again.', mbError, MB_OK, IDOK);
+  Abort;
+end;
+
+procedure PutFolderBack(Name: String);
+var Path: String;
+begin
+  Path := ExpandConstant('{app}\') + Name;
+  if not UpdateDone and (Pos('/' + Name + '/', Moved) > 0) then begin
+    DelTree(Path, True, True, True);
+    Log('AIKB: putting back ' + Name);
+    if not RenameFile(Path + '.old', Path) then Log('AIKB: could not put back ' + Name);
+  end;
+  if UpdateDone then DelTree(Path + '.old', True, True, True);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then begin
+    Aside := True;
+    MoveAside('aikb-cli.exe');
+    MoveAside('AIKB.exe');
+    MoveFolderAside('_internal');
+    MoveFolderAside('git');
+  end;
+  if CurStep = ssPostInstall then UpdateDone := True;
+end;
+
+procedure DeinitializeSetup();
+var Status, App: String; Code: Integer;
+begin
+  if Aside then begin
+    PutFolderBack('git');
+    PutFolderBack('_internal');
+    PutBack('aikb-cli.exe');
+    PutBack('AIKB.exe');
+  end;
+  if UpdateResult = '' then Exit;
+  if UpdateDone then Status := 'updated' else Status := 'failed';
+  SaveStringToFile(UpdateResult + '.tmp', Status, False);
+  RenameFile(UpdateResult + '.tmp', UpdateResult);
+  App := ExpandConstant('{param:AIKBAPP|}');
+  if UpdateReopen and (App <> '') then
+    if not Exec(App, '', ExtractFileDir(App), SW_SHOWNORMAL, ewNoWait, Code) then
+      Log('AIKB update: could not open AIKB: ' + SysErrorMessage(Code));
+end;
 
 function VersionToken(var S: String): String;
 var P: Integer;
@@ -168,7 +323,8 @@ end;
 function InitializeSetup(): Boolean;
 var V, Loc: String;
 begin
-  Result := True;
+  Result := WaitForAikb();
+  if not Result then Exit;
 #ifndef LEGACY_ALLUSERS
   if RegQueryStringValue(HKLM64, UninstKey, 'DisplayVersion', V) or
      RegQueryStringValue(HKLM32, UninstKey, 'DisplayVersion', V) then begin

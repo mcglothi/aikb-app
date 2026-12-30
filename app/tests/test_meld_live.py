@@ -332,8 +332,8 @@ class Live(test_agent_messages.Setup):
         real = messages._locked
 
         @contextmanager
-        def watch(root):
-            with real(root):
+        def watch(root, **options):
+            with real(root, **options):
                 held.append(1)
                 try:
                     yield

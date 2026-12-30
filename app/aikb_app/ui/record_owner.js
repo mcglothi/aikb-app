@@ -49,7 +49,12 @@ function recordText(host, text) {
   return line;
 }
 
+let recordScopeNames = {};  // the owner's own names for scopes
+
 function recordScope(scope) {
+  if (Object.hasOwn(recordScopeNames, scope || "")) return recordScopeNames[scope];
+  const [parent, ...rest] = (scope || "").split("/");
+  if (rest.length && Object.hasOwn(recordScopeNames, parent)) return recordScopeNames[parent] + " / " + recordScope(rest.join("/"));
   return (scope || "").split("/").map(part =>
     part.charAt(0).toUpperCase() + part.slice(1)).join(" / ");
 }
@@ -58,20 +63,35 @@ function recordDate(date) {
   return date ? new Date(date).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) : "Date unavailable";
 }
 
+let recordAnswered = null;  // settles the question on the screen, with its own answer only
 function recordConfirm(title, text, label) {
   const dialog = recordField("record-dialog");
+  recordAnswered?.();  // its "close" may still be on the way
   const previous = document.activeElement;
   recordField("record-dialog-title").textContent = title;
   recordField("record-dialog-text").textContent = text;
   recordField("record-dialog-confirm").textContent = label;
   dialog.returnValue = "cancel";
   return new Promise(resolve => {
-    dialog.addEventListener("close", () => {
+    const closed = () => {
+      if (dialog.open) return;  // the late "close" of the question before this one
+      recordAnswered();
       previous?.focus();
+    };
+    recordAnswered = () => {
+      recordAnswered = null;
+      dialog.removeEventListener("close", closed);
       resolve(dialog.returnValue === "confirm");
-    }, {once: true});
+    };
+    dialog.addEventListener("close", closed);
     dialog.showModal();
   });
+}
+
+/** The checks' own words, in plain ones. */
+function recordReason(reason) {
+  const hint = /^Advisory sensitivity hint\(s\): (.*) — review carefully/.exec(reason);
+  return hint ? "Mentions “" + hint[1].split(", ").join("”, “") + "”. Check that it holds no password or key." : reason;
 }
 
 function recordAffected(result) {
@@ -89,7 +109,7 @@ async function recordMayKeep(text, topic) {
     announce(preview.message || "This looks like a password, key or hidden instruction, so AIKB did not save it.", "warn");
     return false;
   }
-  return verdict.status !== "warn" || await recordConfirm("Review before saving", verdict.reasons.join("\n"), "Save");
+  return verdict.status !== "warn" || await recordConfirm("Review before saving", verdict.reasons.map(recordReason).join("\n"), "Save");
 }
 
 async function recordUndo(revision) {

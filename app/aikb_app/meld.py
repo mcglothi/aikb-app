@@ -185,7 +185,7 @@ class Session:
     def start(self):
         if not _available(self.service):
             return
-        with suppress(OSError), messages._locked(self.root):
+        with suppress(OSError), messages._locked(self.root, save=False):
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.handle = self.path.open("x+b")
             filelock.lock_nb(self.handle.fileno())
@@ -202,13 +202,13 @@ class Session:
         if self.handle is not None:
             self.handle.close()
             self.handle = None
-            with suppress(OSError), messages._locked(self.root):
+            with suppress(OSError), messages._locked(self.root, save=False):
                 self.meta.unlink(missing_ok=True)
                 self.path.unlink(missing_ok=True)
 
     @inbox.grant_lock
     def _call(self, tool, args):
-        with messages._locked(self.root):
+        with messages._locked(self.root, save=False):
             grants = memory_store.read_grants(self.service)
             grant = grants.get(self.assistant, {})
             if not _available(self.service) or not _enabled(grant):
@@ -223,18 +223,20 @@ class Session:
 
     def call(self, tool, args):
         try:
-            result = self._call(tool, args)
+            result = self._call(tool, args, _save=tool == "aikb_progress")
             if not isinstance(result, dict):
                 return result
             # Session files are read while no lock is held. The person may take access away meanwhile, so everything else is asked again.
             live = meld_live.sessions(result["apps"], caller=self.assistant)
-            result = self._call(tool, args)
+            result = self._call(tool, args, _save=False)
             if not isinstance(result, dict):
                 return result
             return NOTE + LIVE_NOTE + "\n" + json.dumps(
                 dict(reports=result["reports"], live_sessions=[
                     {k: v for k, v in row.items() if k != "key"} for row in live if row["app"] in result["apps"]]),
                 ensure_ascii=False, indent=2), False
+        except platform_dirs.WorkspaceChanged as exc:
+            return str(exc), True
         except (OSError, UnicodeError, RecursionError, memory_store.Unavailable):
             return "Refused: " + ERROR, True
 
@@ -338,12 +340,14 @@ class MeldOwner:
         if not _available(self.m1):
             return dict(status="ok", available=False, entries=[], total=0, sessions=[], assistants={})
         try:
-            with messages._locked(self.workspace_dir):
+            with messages._locked(self.workspace_dir, save=False):
                 grants = memory_store.read_grants(self.m1)
                 entries = _entries(self.workspace_dir)
                 return dict(status="ok", available=True, entries=entries[:SHOWN], total=len(entries),
                             sessions=list(_sessions(self.workspace_dir)), computer=_computer(self.workspace_dir),
                             assistants={a: _enabled(g) for a, g in grants.items()})
+        except platform_dirs.WorkspaceChanged as exc:
+            return dict(status="error", message=str(exc))
         except OSError:
             return dict(status="error", message=ERROR)
 
@@ -359,12 +363,14 @@ class MeldOwner:
         if not isinstance(entry_id, str) or not ID.fullmatch(entry_id) or not _available(self.m1):
             return dict(status="error", message=ERROR)
         try:
-            with messages._locked(self.workspace_dir):
+            with messages._locked(self.workspace_dir, save=False):
                 if any(row["id"] == entry_id for row in _entries(self.workspace_dir)):
                     key = _computer(self.workspace_dir, create=True)
                     _append(self.workspace_dir, "deletions." + key + ".ndjson",
                             dict(id=uuid.uuid4().hex, deleted=entry_id, ts_utc=messages._ts_utc_now()))
             return dict(status="ok")
+        except platform_dirs.WorkspaceChanged as exc:
+            return dict(status="error", message=str(exc))
         except OSError:
             return dict(status="error", message=ERROR)
 

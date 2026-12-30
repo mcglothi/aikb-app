@@ -6,11 +6,12 @@ import sys
 import tarfile
 
 
-def reveal(file):
+def reveal(file, *, folder=False):
     if os.name == "nt":  # Explorer wants this exact spelling, with the quotes after the comma
-        subprocess.Popen(f'explorer /select,"{file}"')
+        subprocess.Popen(["explorer", str(file)] if folder else f'explorer /select,"{file}"')
     else:
-        subprocess.Popen(["/usr/bin/open", "-R", str(file)] if sys.platform == "darwin" else ["xdg-open", str(Path(file).parent)],
+        args = ["/usr/bin/open", str(file)] if folder else ["/usr/bin/open", "-R", str(file)]
+        subprocess.Popen(args if sys.platform == "darwin" else ["xdg-open", str(file if folder else Path(file).parent)],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

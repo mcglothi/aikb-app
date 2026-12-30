@@ -234,7 +234,11 @@ class Screen(test_upgrade_window.Browser, Setup):
         self.mailbox("codex-cli")
         other = "document.querySelector('[data-assistant=\"claude-code\"] .mailbox-row select')"
         self.until(f"{other} && ![...{other}.options].some(o => o.value === 'codex-cli')")
-        self.cdp.eval(f"{row}.scrollIntoView({{block: 'center'}})")
+        self.cdp.eval(f"""(() => {{
+            const access = {row}.closest('.harness-access');
+            if (access) access.open = true;
+            {row}.scrollIntoView({{block: 'center'}});
+        }})()""")
         self.picture("messages-switch")
         self.cdp.eval(f"{row}.querySelector('input').click()")
         self.mailbox(None)

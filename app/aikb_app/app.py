@@ -13,9 +13,11 @@ from typing import Any
 
 from aikb_app.backend import Aikb2PreviewBackend
 from aikb_app import better_search, legacy_markdown, memory_store, semantic
+from aikb_app.folder_change import guard_bridge
 from aikb_app.upgrade_owner import starts_with_upgrade
 
 
+@guard_bridge
 class Aikb2JsBridge:
     """Narrow allowlisted JS-to-Python bridge (no shell, no arbitrary FS writes)."""
 
@@ -26,17 +28,20 @@ class Aikb2JsBridge:
     def record_screen(self, text, paste=False, topic=None):
         return self._b.record_screen(text, paste, topic)
 
-    def record_add(self, text, scope, paste=False, confirmed=False, topic=None):
-        return self._b.record_add(text, scope, paste, confirmed, topic)
+    def record_add(self, text, scope=None, paste=False, confirmed=False, topic=None, scopes=None, tags=None):
+        return self._b.record_add(text, scope, paste, confirmed, topic, scopes, tags)
 
     def record_replace(self, memory, text, expected, confirmed=False, topic=None):
         return self._b.record_replace(memory, text, expected, confirmed, topic)
 
-    def record_overview(self, query="", scope="", show_deleted=False, after=None, sort="newest"):
-        return self._b.record_overview(query, scope, show_deleted, after, sort)
+    def record_overview(self, query="", scope="", show_deleted=False, after=None, sort="newest", tag=""):
+        return self._b.record_overview(query, scope, show_deleted, after, sort, tag)
 
     def record_history(self, memory):
         return self._b.record_history(memory)
+
+    def record_confirm_source(self, memory, expected, revision):
+        return self._b.record_confirm_source(memory, expected, revision)
 
     def record_new(self):
         return self._b.record_new()
@@ -50,17 +55,50 @@ class Aikb2JsBridge:
     def record_put_back(self):
         return self._b.record_put_back()
 
-    def record_inbox_decide(self, pid, action, text=None, seen=None, confirmed=None, topic=None):
-        return self._b.record_inbox_decide(pid, action, text, seen, confirmed, topic)
+    def record_inbox_decide(self, pid, action, text=None, seen=None, confirmed=None, topic=None, scopes=None, tags=None):
+        return self._b.record_inbox_decide(pid, action, text, seen, confirmed, topic, scopes, tags)
 
     def record_choices(self, memory):
         return self._b.record_choices(memory)
 
-    def record_settle(self, memory, text, scope, expected, confirmed=False, topic=None):
-        return self._b.record_settle(memory, text, scope, expected, confirmed, topic)
+    def record_preview_settle(self, memory, text, scope, expected, confirmed=False, topic=None):
+        return self._b.record_preview_settle(memory, text, scope, expected, confirmed, topic)
 
-    def record_select_memories(self, query="", scope="", show_deleted=False):
-        return self._b.record_select_memories(query, scope, show_deleted)
+    def record_settle(self, memory, text, scope, expected, confirmed=False, topic=None, confirmation=None):
+        return self._b.record_settle(memory, text, scope, expected, confirmed, topic, confirmation)
+
+    def record_select_memories(self, query="", scope="", show_deleted=False, tag=""):
+        return self._b.record_select_memories(query, scope, show_deleted, tag)
+
+    def record_set_tags(self, memory, expected, add=(), remove=()):
+        return self._b.record_set_tags(memory, expected, add, remove)
+
+    def record_set_tags_many(self, rows, add=(), remove=()):
+        return self._b.record_set_tags_many(rows, add, remove)
+
+    def record_edit_labels(self, rows, changes, confirmation=None, save=False):
+        return self._b.record_edit_labels(rows, changes, confirmation, save)
+
+    def scope_add(self, name):
+        return self._b.scope_add(name)
+
+    def scope_rename(self, scope, name):
+        return self._b.scope_rename(scope, name)
+
+    def scope_remove(self, scope):
+        return self._b.scope_remove(scope)
+
+    def record_preview_scopes(self, memory, expected, scopes):
+        return self._b.record_preview_scopes(memory, expected, scopes)
+
+    def record_preview_scopes_many(self, rows, scopes):
+        return self._b.record_preview_scopes_many(rows, scopes)
+
+    def record_set_scopes(self, memory, expected, scopes, confirmation):
+        return self._b.record_set_scopes(memory, expected, scopes, confirmation)
+
+    def record_set_scopes_many(self, rows, scopes, confirmation):
+        return self._b.record_set_scopes_many(rows, scopes, confirmation)
 
     def record_delete_many(self, rows):
         return self._b.record_delete_many(rows)
@@ -85,6 +123,15 @@ class Aikb2JsBridge:
 
     def record_discard(self, pending_id):
         return self._b.record_discard(pending_id)
+
+    def restart_hints(self):
+        return self._b.restart_hints()
+
+    def restart_dismiss(self, rows):
+        return self._b.restart_dismiss(rows)
+
+    def harness_permission(self, wanted, token, place=None):
+        return self._b.harness_permission(wanted, token, place)
 
     def harness_places(self):
         return self._b.harness_places()
@@ -130,6 +177,21 @@ class Aikb2JsBridge:
 
     def guides_put_back(self, guide, place=None):
         return self._b.guides_put_back(guide, place)
+
+    def folder_show(self):
+        return self._b.folder_show()
+
+    def folder_prepare(self, choice):
+        return self._b.folder_prepare(choice)
+
+    def folder_run(self, change_id):
+        return self._b.folder_run(change_id)
+
+    def folder_cancel(self, change_id):
+        return self._b.folder_cancel(change_id)
+
+    def folder_close(self):
+        return self._b.folder_close()
 
     def backup_create(self):
         return self._b.backup_create()
@@ -191,8 +253,20 @@ class Aikb2JsBridge:
     def git_ready(self):
         return self._b.git_ready()
 
-    def note_list(self, query="", folder=None, guides=False, after=None, sort="name"):
-        return self._b.note_list(query, folder, guides, after, sort)
+    def note_list(self, query="", folder=None, guides=False, after=None, sort="name", folded=None, mode="todo"):
+        return self._b.note_list(query, folder, guides, after, sort, folded, mode)
+
+    def note_memory_queue(self, paths=None, folder=None):
+        return self._b.note_memory_queue(paths, folder)
+
+    def note_keep_documents(self, folder):
+        return self._b.note_keep_documents(folder)
+
+    def note_memory_group(self, id):
+        return self._b.note_memory_group(id)
+
+    def note_memory_decide(self, id, action, selection=None):
+        return self._b.note_memory_decide(id, action, selection)
 
     def note_read(self, path):
         return self._b.note_read(path)
@@ -214,6 +288,9 @@ class Aikb2JsBridge:
 
     def set_app_setting(self, name, value, sure=False):
         return self._b.set_app_setting(name, value, sure)
+
+    def set_window_preference(self, name, value):
+        return self._b.set_window_preference(name, value)
 
     def support_show(self):
         return self._b.support_show()
@@ -238,6 +315,18 @@ class Aikb2JsBridge:
 
     def updates_open(self):
         return self._b.updates_open()
+
+    def updates_install(self):
+        return self._b.updates_install()
+
+    def updates_install_state(self):
+        return self._b.updates_install_state()
+
+    def updates_install_cancel(self):
+        return self._b.updates_install_cancel()
+
+    def updates_install_restart(self):
+        return self._b.updates_install_restart()
 
     def feedback_open(self, kind):
         return self._b.feedback_open(kind)

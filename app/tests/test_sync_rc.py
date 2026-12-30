@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from aikb_app import cli, sync_frontend
+from aikb_app import cli, platform_dirs, sync_frontend
 from aikb_app.m1.service import AikbM1Service
 
 
@@ -68,6 +68,26 @@ class SyncIntegration(unittest.TestCase):
         self.assertEqual(sync_frontend.sync(self.a, push=True, resolver=self.private)["status"], "pushed")
         self.assertEqual(sync_frontend.sync(b, resolver=self.private)["status"], "pulled_ff")
         self.assertEqual((b / "personal/note.md").read_text(), "# A reviewed note\n")
+
+    def test_format_two_sync_refuses_a_stale_workspace(self):
+        self.service(self.a)
+        marker = self.a / ".aikb/workspace.json"
+        self.assertEqual(json.loads(marker.read_text())["format_version"], 2)
+        git(self.a, "add", ".")
+        git(self.a, "commit", "-qm", "format marker")
+        current = self.root / "current"
+        current.mkdir()
+        with mock.patch.dict(os.environ, {"AIKB_APP_HOME": str(self.root / "app-home")}):
+            platform_dirs.remember_workspace(current)
+            token = platform_dirs.workspace_client.set("desktop")
+            try:
+                with mock.patch.object(sync_frontend.transport, "sync_workspace_with_remote") as sync:
+                    result = sync_frontend.sync(self.a, resolver=self.private)
+                    self.assertEqual(result["status"], "error", result)
+                    self.assertIn("folder changed", result["message"])
+                    sync.assert_not_called()
+            finally:
+                platform_dirs.workspace_client.reset(token)
 
     def test_push_safety_and_sync_work_without_statvfs(self):
         """Windows has no os.statvfs. Remove it here so every platform catches a regression."""

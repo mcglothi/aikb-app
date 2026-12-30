@@ -117,18 +117,43 @@ class NoteListOwner:
             raise FileNotFoundError(str(path))
         return root, file
 
-    def note_list(self, query="", folder=None, guides=False, after=None, sort="name"):
-        """One page of notes, from the one that follows `after`. `folder` "" means the ones that lie loose in the AIKB, and None means all."""
+    def note_list(self, query="", folder=None, guides=False, after=None, sort="name", folded=None, mode="todo"):
+        """One page after the cursor. An empty folder name selects loose notes, and None selects all.
+
+        The window passes folded folder names, or {"except": names} when all others are folded.
+        This also groups dated pages by folder. Search ignores folding.
+        """
         try:
             root = self.workspace_dir.resolve()
             listed = _all(root)
             mine = [one for one in listed if not one[3]]
             _read.keep_only((root, "window"), {one[1] for one in listed})
+            from aikb_app import note_memories
+
+            statuses, kept, conversion = note_memories.catalog(root) if mine and not guides else ({}, set(), {})
             folders = {}
-            for one in mine:
-                folders[_folder(one[0])] = folders.get(_folder(one[0]), 0) + 1
-            wanted = [one for one in listed if one[3]] if guides else [one for one in mine if folder is None or _folder(one[0]) == folder]
-            found = _holding(root, wanted, str(query or ""))
+            progress = {}
+            wanted = []
+            for one in (row for row in listed if row[3] == guides):
+                path = one[0]
+                name = _folder(path)
+                status = "document" if name in kept else statuses.get(path, "todo")
+                if not guides:
+                    info = folders.setdefault(name, dict(name=name, count=0,
+                                              closed=bool(name) and not notes.SCOPE_NAME.fullmatch(name)))
+                    info["count"] += 1
+                    done = progress.setdefault(name, dict(done=0, todo=0, kept=name in kept))
+                    done["done"] += status == "done"
+                    done["todo"] += status in ("todo", "changed")
+                if (guides or (folder is None or name == folder) and
+                        (mode == "all" or status in ("todo", "changed"))):
+                    wanted.append(one)
+            query = str(query or "").strip()
+            if folded and not (query or guides):
+                inverted = isinstance(folded, dict)
+                names = set(folded.get("except", ()) if inverted else folded)
+                wanted = [one for one in wanted if (_folder(one[0]) in names) == inverted]
+            found = _holding(root, wanted, query)
             if sort == "name":
                 rest = found if after is None else [one for one in found if _order(one[0]) > _order(after)]
                 page = rest[:PAGE]
@@ -138,15 +163,26 @@ class NoteListOwner:
                 dated = _dates(root, found)
 
                 def key(one):
-                    return (*_date_order(dated.get(one[0], ""), sort), *_order(one[0]))
+                    date = _date_order(dated.get(one[0], ""), sort)
+                    folder = _folder(one[0])
+                    group = (bool(folder), folder.casefold(), folder) if folded is not None and not guides else ()
+                    return (*group, *date, *_order(one[0]))
 
                 rest = sorted((one for one in found if after is None or key(one) > tuple(after)), key=key)
                 page = rest[:PAGE]
                 cursor = list(key(page[-1])) if len(rest) > PAGE else None
             else:
                 raise ValueError("Invalid sort")
-            return dict(status="ok", notes=_rows(root, page, dated), found=len(found), next=cursor,
-                        total=len(mine), guides=len(listed) - len(mine), folders=[dict(name=name, count=count, closed=bool(name) and not notes.SCOPE_NAME.fullmatch(name)) for name, count in folders.items()])
+            rows = _rows(root, page, dated)
+            pending = conversion.get("pending", {})
+            reviewing = set(conversion.get("reviewing", ()))
+            for row in rows:
+                path = row["path"]
+                row.update(conversion="document" if row["folder"] in kept else statuses.get(path, "todo"),
+                           queued=path in pending or path in reviewing, queue_id=pending.get(path))
+            return dict(status="ok", notes=rows, found=len(found), next=cursor, total=len(mine),
+                        guides=len(listed) - len(mine), folders=list(folders.values()), progress=progress,
+                        conversion=conversion)
         except (OSError, ValueError, TypeError, AttributeError):
             return dict(status="error", message=WORDS["failed"], notes=[], found=0, next=None, total=0, guides=0, folders=[])
 
@@ -158,7 +194,14 @@ class NoteListOwner:
             if info.st_size > notes.MAX_FILE_BYTES:
                 return dict(status="ok", path=path, title=file.stem, text="", changed=changed, hidden=False, message=WORDS["large"])
             text = file.read_text(encoding="utf-8-sig", errors="replace")
-            return dict(status="ok", path=path, title=_title(text, file.stem), text=text, changed=changed, hidden=_hidden(root, file, path), message="")
+            from aikb_app import note_memories
+
+            folder = _folder(path)
+            statuses, kept, conversion = note_memories.catalog(root) if not _is_guide(Path(path).parts) else ({}, set(), {})
+            status = "document" if folder in kept else statuses.get(path, "todo") if conversion else None
+            return dict(status="ok", path=path, title=_title(text, file.stem), text=text,
+                        changed=changed, hidden=_hidden(root, file, path), message="", conversion=status,
+                        queued=path in conversion.get("pending", {}) or path in conversion.get("reviewing", ()))
         except (OSError, ValueError, TypeError):
             return dict(status="error", message=WORDS["gone"])
 

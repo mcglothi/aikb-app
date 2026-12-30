@@ -1,4 +1,4 @@
-"""Store for AIKB records (format 4): saving, recall, Git and backups. FORMAT-4.md is the specification."""
+"""Store for AIKB records: saving, recall, Git and backups. See FORMAT-4.md and FORMAT-5.md."""
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
@@ -18,8 +18,9 @@ import threading
 import time
 import uuid
 
-from .records import (DAMAGE, DIR, EXT, FOREIGN, FORM, HELD, ID, LIMIT, NAME, VERSION, Answer, Index, Item, Reason,
-                      b32, candidate, contains_rejected, encode, file_name, new_id, read, split_name, state_of, unify)
+from .records import (DAMAGE, DIR, EXT, FOREIGN, FORM, HELD, ID, LATEST_VERSION, LIMIT, MAX_USER_TAGS, NAME,
+                      TAG_FIELDS, VERSION, Answer, Index, Item, Reason, b32, candidate, candidate_fields, candidates_of, contains_rejected, encode,
+                      file_name, new_id, read, scopes_of, split_name, state_of, tag_key, unify)
 from .tips import GitTrouble, Tips
 
 WORKSPACE = "workspace.json"
@@ -176,6 +177,7 @@ class Store:
         self.damaged = self.local / "state-damaged"
         self.tips = Tips(self.root)
         self.cache_lock = threading.RLock()
+        self.held_open, self.texts = None, {}  # see prepare_many
         # Where drafts wait: beside `state`, or in the workspace if that is on another volume.
         self.outbox = self.root / ".aikb-draft"
         self.draft = f"draft-{b32(f'{socket.gethostname()}:{self.local}'.encode(errors='replace'), 10)}-"  # so that no other device's draft is ever removed
@@ -240,6 +242,9 @@ class Store:
     def _write(self):
         """The single writer in any process. Starts by learning what is new, so that everything
         seen is also remembered. Closing without a commit rolls back."""
+        if (db := self._mine()) is not None:
+            yield db
+            return
         try:
             with self.cache_lock, self._open() as db:
                 self._load(db)  # finds any damage before the write begins
@@ -267,6 +272,43 @@ class Store:
                 finally:  # one transaction, so no other writer can come between looking and remembering
                     with suppress(HistoryLost, sqlite3.DatabaseError), self._damage(sqlite3.DatabaseError):
                         self._remember(db)  # files are already durable; the next recall remembers them or reports the damage
+
+    def _mine(self):
+        held = self.held_open
+        return held[1] if held and held[0] == threading.get_ident() else None
+
+    @contextmanager
+    def prepare_many(self):
+        """One look at the folder for all the questions that preparing a large edit asks. Nothing may be saved in it:
+        the save looks again and refuses what changed meanwhile."""
+        with self._write() as db:
+            if self._mine() is not None:
+                yield
+                return
+            self.held_open = threading.get_ident(), db
+            self.texts = {}
+            try:
+                yield
+            finally:
+                self.held_open, self.texts = None, {}
+
+    def _texts(self, scope):
+        """{candidate: memories} of the current known values in this scope."""
+        if self._mine() is not None and scope in self.texts:
+            return self.texts[scope]
+        index, found = self.index, defaultdict(set)
+        for memory, rows in index.rows.items():
+            if not any(scope in scopes_of(entry) for _, entry, _ in rows):
+                continue
+            tips = index.view(memory).tips
+            for revision, entry, _ in rows:
+                if revision in tips and scope in scopes_of(entry) and entry.get("value") is not None:
+                    found[candidate(index.workspace, scope, entry["value"])].add(memory)
+                    if len(scopes_of(entry)) > 1 and (key := candidates_of(index.workspace, entry).get(scope)):
+                        found[key].add(memory)
+        if self._mine() is not None:
+            self.texts[scope] = found
+        return found
 
     def _replace_lost_history(self):
         with closing(sqlite3.connect(self.lock, timeout=self.patience, isolation_level=None)) as held:
@@ -551,9 +593,10 @@ class Store:
             if self.blind:  # a withdrawal may be in there, of any memory
                 self.pause = "unreadable_record"
 
-    def recall(self, grants=(), *, scoped=False, topics=False):
+    def recall(self, grants=(), *, scoped=False, topics=False, sources=None, scope_sets=False):
         """Values in the granted scopes, whether that is everything, and if not, why. Scoped values are (scope, text); with topics=True they are
-        (scope, text, topic, (date last saved or "", whether that was an import))."""
+        (scope, text, topic, (date last saved or "", whether that was an import)).
+        With scope_sets=True the scope field is a set of granted scopes."""
         def nothing(code):
             return Answer({}, False, (Reason(code),))
         with self.cache_lock:
@@ -564,7 +607,11 @@ class Store:
                         return self._answer(grants)
                     try:
                         self._refresh()
-                        return self._answer(grants, scoped=scoped, topics=topics)  # before loading again: rows newer than the scan would look missing
+                        # Answer before loading again: rows newer than the scan would look missing.
+                        answer = self._answer(grants, scoped=scoped, topics=topics, scope_sets=scope_sets)
+                        if sources is not None:
+                            sources.update((m, entries) for m, entries in self.index.sources.items() if m in answer.values)
+                        return answer
                     finally:
                         with suppress(sqlite3.OperationalError):  # a busy writer or a full disk must not stop recall
                             db.execute("PRAGMA busy_timeout=0")
@@ -576,11 +623,11 @@ class Store:
             except (sqlite3.OperationalError, OSError):
                 return nothing("busy")
 
-    def _answer(self, grants, *, scoped=False, topics=False):
+    def _answer(self, grants, *, scoped=False, topics=False, scope_sets=False):
         pause = "history_lost" if self.lost else self.pause
         if pause:
             return Answer({}, False, (Reason(pause),))
-        answer = self.index.answer(grants, scoped=scoped, topics=topics)
+        answer = self.index.answer(grants, scoped=scoped, topics=topics, scope_sets=scope_sets)
         codes = ["workspace_mismatch"] * self.mismatch + ["missing_file"] * self._unmet()
         if self.linked and Reason("unreadable_record") not in answer.reasons:
             codes.append("unreadable_record")
@@ -593,8 +640,28 @@ class Store:
         """A record for `save`. To retry, save the same record again."""
         with self._write():
             self._ready()
-            return {"version": VERSION, "workspace": self.index.workspace, "nonce": nonce or new_id(),
-                    "basis": {"by": by, "type": type, **dict(basis)}, "entries": list(entries), **fields}
+            entries = [dict(e) for e in entries]
+            for e in entries:
+                for field in TAG_FIELDS:
+                    if e.get(field) == []:
+                        del e[field]
+                if "scopes" in e:
+                    if not isinstance(e["scopes"], (list, tuple, set, frozenset)) or not all(
+                            isinstance(s, str) for s in e["scopes"]):
+                        raise ValueError("scopes must be a collection of scope keys")
+                    e["scopes"] = sorted(set(e["scopes"]))
+                    if "scope" in e and scopes_of(e) != (e.pop("scope"),):
+                        raise ValueError("scope and scopes disagree")
+            version = LATEST_VERSION if any(
+                "memory" in e and (len(scopes_of(e)) > 1 or e.keys() & set(TAG_FIELDS)
+                                   or self.index.upgraded(e["memory"])) for e in entries) else VERSION
+            for e in entries:
+                if "memory" in e and version == LATEST_VERSION and "scope" in e:
+                    e["scopes"] = [e.pop("scope")]
+                elif version == VERSION and "scopes" in e and len(scopes_of(e)) == 1:
+                    e["scope"], = e.pop("scopes")
+            return {"version": version, "workspace": self.index.workspace, "nonce": nonce or new_id(),
+                    "basis": {"by": by, "type": type, **dict(basis)}, "entries": entries, **fields}
 
     def _ready(self):
         if self.stopped:
@@ -628,31 +695,44 @@ class Store:
         return item, raw
 
     def _check_save(self, item):
+        for e in item.entries:
+            if "memory" not in e:
+                continue
+            memory = e["memory"]
+            if item.ref not in self.index.items:
+                if "scope" in e and self.index.upgraded(memory):
+                    raise ValueError("this memory now needs a version 5 record")
+                if "scopes" in e and e["kind"] == "add" and self.index.rows.get(memory):
+                    raise ValueError("a version 5 add needs a new memory ID")
+            if e.keys() & set(TAG_FIELDS):
+                from aikb_app.app_settings import together
+                from aikb_app.m1.screening import screen_text
+                # Words such as "token" are fine in a tag, and so is any tag on a text that was already kept.
+                already = screen_text(e["value"]).status == "blocked"
+                for typed in e.get("tags_add", ()):
+                    for label in {typed, tag_key(typed)}:
+                        inputs = (label,) if already else (label, *together(e["value"], label))
+                        if any(screen_text(text).status == "blocked" for text in inputs):
+                            raise ValueError("a tag needs screening review")
         with self._trial(item) as index:
             for e in item.entries:
                 if e.get("value") is not None:
                     for view in (index.view(e["memory"]), index.view(e["memory"], index.active)):
-                        if view.state != state_of(e):
+                        if view.state != state_of(e, index.upgraded(e["memory"]), index.workspace):
                             raise ReviewRequired(e["memory"], view)
+                        if e.get("tags_add") and len(view.tags) > MAX_USER_TAGS:
+                            raise ValueError(f"a memory can have at most {MAX_USER_TAGS} tags")
 
     def check_save(self, record):
         with self._write():
             item, _ = self._item(record)
             self._check_save(item)
 
-    def has_text(self, scope, text):
+    def has_text(self, scope, text, *, except_memory=None):
         """Compare current known values, even when withheld, in the exact scope."""
         with self._write():
-            index = self.index
-            key = candidate(index.workspace, scope, text)
-            for memory, rows in index.rows.items():
-                tips = index.view(memory).tips
-                if any(revision in tips and entry.get("scope") == scope
-                       and entry.get("value") is not None
-                       and candidate(index.workspace, scope, entry["value"]) == key
-                       for revision, entry, _ in rows):
-                    return True
-            return False
+            key = candidate(self.index.workspace, scope, text)
+            return bool(self._texts(scope).get(key, set()) - {except_memory})
 
     def memories(self):
         with self._inspect():
@@ -685,17 +765,78 @@ class Store:
             return sorted(ref for ref in self.index.active
                           if any(e["kind"] == "reject" for e in self.index.items[ref].entries))
 
-    def save(self, record, step=lambda phase: None):
+    def save(self, record, step=lambda phase: None, *, guard=lambda: None):
         """Publish one record, once and whole. Raises ReviewRequired if a value in it would be withheld."""
         with self._write() as db:
             item, raw = self._item(record)
             if item.ref not in self.index.active:
                 self._check_save(item)
+                guard()
                 self._activate(item, raw, step)
                 for e in item.entries:
                     if e["kind"] == "dismiss":
                         self._clear_held(e["record"])
             return item.ref
+
+    def save_edits(self, records, expected, guard):
+        """Preflight all parts against one snapshot before publishing any of them."""
+        with self._write():
+            for memory, tips in expected.items():
+                if any(sorted(self.index.view(memory, live).tips) != tips for live in (None, self.index.active)):
+                    raise ValueError("Memory changed since preview; refresh and try again")
+            parts = [self._item(record) for record in records]
+            for item, _ in parts:
+                self._check_save(item)
+            guard()
+            for item, raw in parts:
+                self._activate(item, raw)
+            return [f"{item.ref}:{i}" for item, _ in parts for i in range(len(item.entries))]
+
+    def edit_revisions(self, revision):
+        """All entries covered by an owner edit's Undo, including other files of the operation."""
+        ref = revision.split(":")[0]
+        with self._inspect() as db:
+            item = self.index.items.get(ref)
+            if item is None or item.code:
+                return []
+            record = json.loads(FORM.fullmatch(unify(self._bytes(db, ref)))[2])
+            reason = record["basis"].get("reason")
+            if reason not in ("edit tags", "edit scopes"):
+                return []
+            parts = [item]
+            if item.operation:
+                parts = [i for i in self.index.items.values() if i.operation and
+                         i.operation["id"] == item.operation["id"]]
+                if {i.operation.get("part") for i in parts} != set(range(1, item.operation["of"] + 1)):
+                    raise ValueError("This edit has not fully arrived.")
+            if any(not self.index._here(i.ref, self.index.active) for i in parts):
+                raise ValueError("This edit has not fully arrived.")
+            return [(f"{i.ref}:{n}", e, reason) for i in sorted(parts, key=lambda p: p.ref)
+                    for n, e in enumerate(i.entries)]
+
+    def reverse_tags(self, memory, revision):
+        """Reverse this revision's tag operations, leaving later changes to those keys in place."""
+        with self._inspect():
+            index = self.index
+            rows = {r: e for r, e, i in index.rows[memory] if index._here(i.ref, index.active)}
+            target = rows[revision]
+            ancestors, pending = set(), list(target.get("parents", ()))
+            while pending:
+                parent = pending.pop()
+                if parent not in ancestors and parent in rows:
+                    ancestors.add(parent)
+                    pending.extend(rows[parent].get("parents", ()))
+            before = index.view(memory, {r.split(":")[0] for r in ancestors}).tags
+            before = {tag_key(label): label for label in before}
+            current = {tag_key(label): label for label in index.view(memory, index.active).tags}
+            others = {tag_key(label) for r, e in rows.items() if r != revision and r not in ancestors
+                      for field in TAG_FIELDS for label in e.get(field, ())}
+            return {
+                "tags_add": [before[k] for label in target.get("tags_remove", ())
+                             if (k := tag_key(label)) in before and k not in current and k not in others],
+                "tags_remove": [label for label in target.get("tags_add", ())
+                                if (k := tag_key(label)) not in before and k in current and k not in others],
+            }
 
     def _activate(self, item, raw, step=lambda phase: None):
         self._place(item.name, raw, step)
@@ -748,7 +889,7 @@ class Store:
             os.replace(new, rule)
             sync_dir(self.outbox)
 
-    def affected(self, record, *, topics=False):
+    def affected(self, record, *, topics=False, scopes=False):
         """{memory: (before, after)} for the owner to see before saving a rejection, undo or dismissal.
         Each is a value (or topic with topics=True), None, or "held"."""
         with self._write():
@@ -757,20 +898,34 @@ class Store:
                 memories = set(index.dirty)
                 after = {m: index.view(m).state for m in memories}
             before = {m: self.index.view(m).state for m in memories}
+            if scopes:
+                return {m: (before[m][0] if isinstance(before[m], tuple) else (),
+                            after[m][0] if isinstance(after[m], tuple) else ())
+                        for m in memories if before[m] != after[m]}
             show = lambda state: state if isinstance(state, str) or state is None else state[4] if topics else state[1]
             return {m: (show(before[m]), show(after[m])) for m in memories if before[m] != after[m]}
 
     def outstanding(self, memory, value, scope, candidate=None):
         """What the owner must have seen to settle a memory with this value: the parents and candidate of a resolve."""
-        if candidate is not None and (not ID.fullmatch(candidate) or value is None):
+        if isinstance(candidate, str) and not ID.fullmatch(candidate) or candidate is not None and value is None:
             raise ValueError("a candidate needs a value and a valid ID")
+        if not isinstance(scope, str):
+            scope = sorted(set(scope))
         with self._write():
-            parents, candidate = self.index.outstanding(memory, value, scope, candidate_id=candidate)
+            parents, chosen = self.index.outstanding(memory, value, scope, candidate_id=candidate)
+            keys = (scope,) if isinstance(scope, str) else tuple(scope)
+            fields = candidate_fields(keys, chosen if isinstance(chosen, dict) else
+                                      {keys[0]: chosen} if chosen else {})
+            scopes = {"scope": scope} if isinstance(scope, str) else {"scopes": scope}
             while parents:
-                entry = {"kind": "resolve", "memory": memory, "scope": scope, "value": value, "parents": parents,
-                         **({"candidate": candidate} if candidate else {})}
-                with self._trial(Item("trial", entries=[entry])) as index:
-                    more, _ = index.outstanding(memory, value, scope, parents, candidate_id=candidate)
+                entry = {"kind": "resolve", "memory": memory, **scopes, "value": value, "parents": parents,
+                         **fields}
+                trial = entry
+                if "scope" in entry and self.index.upgraded(memory):
+                    trial = {k: v for k, v in entry.items() if k != "scope"}
+                    trial["scopes"] = [scope]
+                with self._trial(Item("trial", entries=[trial])) as index:
+                    more, _ = index.outstanding(memory, value, scope, parents, candidate_id=chosen)
                 if set(more) <= {*parents, "trial:0"}:
                     return entry
                 parents = sorted({*more} - {"trial:0"})
@@ -786,6 +941,9 @@ class Store:
     @contextmanager
     def _inspect(self, *, lost=False):
         """Read a snapshot without waiting for the storage writer."""
+        if not lost and (db := self._mine()) is not None:
+            yield db
+            return
         with self.cache_lock:
             if lost:
                 with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
@@ -816,7 +974,7 @@ class Store:
     def scopes(self, *, readonly=False):
         """Every scope named by a known memory revision, including withdrawn and unmerged ones."""
         with (self._inspect() if readonly else self._write()):
-            return sorted({e["scope"] for rows in self.index.rows.values() for _, e, _ in rows})
+            return sorted({s for rows in self.index.rows.values() for _, e, _ in rows for s in scopes_of(e)})
 
     def contains_rejected(self, text, scope, max_words=40):
         """Owner-only warning for text containing a known, undismissed rejection in this scope."""
@@ -841,19 +999,22 @@ class Store:
         """Memories that carry one of these candidates in any version, so rejecting it would hide them."""
         with self._inspect():
             return {memory for memory, rows in self.index.rows.items()
-                    if any(e.get("candidate") in candidates for _, e, _ in rows)}
+                    if any(candidates.intersection(candidates_of(self.index.workspace, e).values())
+                           for _, e, _ in rows)}
 
-    def owner_snapshot(self):
+    def owner_snapshot(self, *, source_evidence=False):
         """Current owner summaries and rejection decisions from one read."""
         with self._inspect():
             index = self.index
-            scopes = sorted({e["scope"] for rows in index.rows.values() for _, e, _ in rows})
+            scopes = sorted({s for rows in index.rows.values() for _, e, _ in rows for s in scopes_of(e)})
             answer = self._answer(scopes)
             reasons = defaultdict(list)
             for reason in answer.reasons:
                 reasons[reason.memory].append(reason.code)
             items, candidates = [], {}
             for memory, rows in index.rows.items():
+                if not rows:  # a save interrupted before publication can leave an empty trial entry
+                    continue
                 known = index.view(memory)
                 active = index.view(memory, index.active)
                 latest = max(rows, key=lambda row: (row[0] in known.tips,
@@ -872,18 +1033,27 @@ class Store:
                     last_text = " / ".join(dict.fromkeys(
                         e["value"] for key, e, _ in rows if key in known.tips and e.get("value") is not None)) or last_text
                 summary = dict(memory=memory, value=text, topic=entry.get("topic", "") if text is not None else "", text=text if text is not None else last_text,
-                               scope=entry["scope"],
+                               scope=scopes_of(entry)[0],
                                date=max((index.items[tip.split(":")[0]].created_at or ""
                                          for tip in known.tips), default=item.created_at or "") or None,
                                tips=sorted(known.tips),
                                deleted=deleted, reasons=reasons[memory] + reasons[None])
+                if index.upgraded(memory):
+                    summary.update(scopes=sorted(known.scopes), tags=list(active.tags[:MAX_USER_TAGS]))
+                if text is not None and memory in index.sources:
+                    sourced = max((row for row in rows if row[0] in known.tips and row[1].get("source")),
+                                  key=lambda row: (row[2].created_at or "", row[0]), default=None)
+                    if sourced:
+                        summary["source"] = sourced[1]["source"]
+                        if source_evidence:
+                            summary["source_evidence"] = sourced[1].get("evidence", "")
                 items.append(summary)
                 for _, e, _ in rows:
-                    if "candidate" in e:
-                        previous = candidates.get(e["candidate"])
+                    for key in candidates_of(index.workspace, e).values():
+                        previous = candidates.get(key)
                         if previous is None or (summary["date"] or "", memory) > (
                                 previous["date"] or "", previous["memory"]):
-                            candidates[e["candidate"]] = summary
+                            candidates[key] = summary
             rejections = []
             for ref in index.active:
                 item = index.items[ref]
@@ -909,7 +1079,8 @@ class Store:
             if entry["kind"] == "reject":
                 keys = {e["candidate"] for e in record["entries"] if e["kind"] == "reject"}
                 ids = [mid for mid, rows in self.index.rows.items()
-                       if any(e.get("candidate") in keys for _, e, _ in rows)]
+                       if any(keys.intersection(candidates_of(self.index.workspace, e).values())
+                              for _, e, _ in rows)]
             elif entry["kind"] == "add" and item.operation:
                 ids = [mid for mid, rows in self.index.rows.items()
                        if any(i.operation and i.operation["id"] == item.operation["id"] for _, _, i in rows)]
@@ -956,7 +1127,10 @@ class Store:
                 record = json.loads(FORM.fullmatch(unify(raw))[2])
                 del record["entries"]
                 records[item.ref] = record
-            return {"revision": key, "entry": deepcopy(entry), "record": records[item.ref],
+            entry = deepcopy(entry)
+            if "scopes" in entry and len(entry["scopes"]) == 1:
+                entry["scope"], = entry.pop("scopes")
+            return {"revision": key, "entry": entry, "record": records[item.ref],
                     "active": item.ref in index.active, "dismissed": index._declined(item.ref, index.active),
                     "undo": undo}
 
@@ -968,7 +1142,7 @@ class Store:
             elif entry["kind"] == "resolve" and not undo["restore"]:
                 undo = {"delete": True}
             history.append(describe(key, entry, item, undo))
-        related = {("candidate", e["candidate"]) for _, e, _ in rows if "candidate" in e}
+        related = {("candidate", key) for _, e, _ in rows for key in candidates_of(index.workspace, e).values()}
         related |= {("operation", i.operation["id"]) for _, e, i in rows if i.operation and e["kind"] == "add"}
         related |= {("record", i.ref) for _, _, i in rows}
         related |= {("record", p.split(":")[0]) for _, e, _ in rows for p in e.get("parents", ())}
@@ -984,16 +1158,18 @@ class Store:
                         decisions[key] = (key, e, item)
         history.extend(describe(key, e, i, {"dismiss": i.ref} if e["kind"] == "reject" else {})
                        for key, e, i in sorted(decisions.values()))
+        index.settle()
+        value = next((index.values[s][memory][0] for s in known.scopes if memory in index.values.get(s, {})), None)
+        result = dict(memory=memory, value=value, tags=list(active.tags),
+                      history=history, tips=sorted(known.tips), active_tips=sorted(active.tips))
         if not diagnostics:
-            return {"memory": memory, "history": history, "tips": sorted(known.tips),
-                    "active_tips": sorted(active.tips)}
-        scopes = {e["scope"] for _, e, _ in rows}
+            return result
+        scopes = {s for _, e, _ in rows for s in scopes_of(e)}
         answer = self._answer(scopes)
-        return {"memory": memory, "value": answer.values.get(memory),
-                "topic": known.state[4] if answer.values.get(memory) is not None else "", "history": history,
-                "tips": sorted(known.tips), "active_tips": sorted(active.tips),
-                "reasons": [r.code for r in answer.reasons if r.memory == memory or r.memory is None],
-                "notices": [r.code for r in answer.notices if r.memory == memory]}
+        return dict(result, value=answer.values.get(memory), scopes=sorted(known.scopes),
+                    topic=known.state[4] if answer.values.get(memory) is not None else "",
+                    reasons=[r.code for r in answer.reasons if r.memory == memory or r.memory is None],
+                    notices=[r.code for r in answer.notices if r.memory == memory])
 
     def undo_entry(self, operation):
         """The retract that undoes an import (rule 25)."""

@@ -120,18 +120,17 @@ def agree_to_share(root: Path, organization: str, remote: str = "origin") -> dic
     found = check_safety(root, remote)
     if not organization or found.get("organization") != organization:
         return {"status": "changed", "message": "The repository changed since you looked. Check again."}
-    config = platform_dirs.load_config()
-    known = config.get("shared_repositories")
-    config["shared_repositories"] = {**(known if isinstance(known, dict) else {}), remote_privacy.key(found["urls"][0]): organization}
-    platform_dirs.save_config(config)
+    with platform_dirs.edit_config() as config:
+        known = config.get("shared_repositories")
+        config["shared_repositories"] = {**(known if isinstance(known, dict) else {}), remote_privacy.key(found["urls"][0]): organization}
     return {"status": "ok"}
 
 
 def forget_share(url: str) -> None:
-    config = platform_dirs.load_config()
-    known = config.get("shared_repositories")
-    if isinstance(known, dict) and known.pop(remote_privacy.key(url), None) is not None:
-        platform_dirs.save_config(config)
+    with platform_dirs.edit_config() as config:
+        known = config.get("shared_repositories")
+        if isinstance(known, dict):
+            known.pop(remote_privacy.key(url), None)
 
 
 def sync(root: Path, remote: str = "origin", *, push: bool = False, legacy_clients_ready: bool = False, resolver=None, keep_both: bool = False) -> dict:
@@ -140,6 +139,10 @@ def sync(root: Path, remote: str = "origin", *, push: bool = False, legacy_clien
         return problem
     if memory_store.is_format3(root):
         return record_sync.sync(root, remote, push=push, safety=lambda: check_safety(root, remote, resolver=resolver), keep_both=keep_both)
+    try:
+        platform_dirs.require_save(root)
+    except platform_dirs.MissingWorkspace as exc:
+        return {"status": "error", "message": str(exc), "pushed": False}
     try:
         meta = json.loads((root / ".aikb" / "workspace.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):

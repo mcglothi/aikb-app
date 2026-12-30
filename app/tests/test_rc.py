@@ -235,7 +235,7 @@ class EntryPoints(unittest.TestCase):
 
     def test_version(self):
         r = self.run_main("--version")
-        self.assertEqual(json.loads(r.stdout)["version"], "2.0.0-rc.3")
+        self.assertEqual(json.loads(r.stdout)["version"], "2.0.0-rc.6")
 
     def test_mcp_without_workspace_explains(self):
         with tempfile.TemporaryDirectory() as td:

@@ -9,6 +9,7 @@ V=$("$VENV/bin/python" -c "import sys; sys.path.insert(0,'$RC/app'); import aikb
 ARCH=$(uname -m); OUT="$RC/packaging/linux/out"; mkdir -p "$OUT"; rm -rf build dist
 "$VENV/bin/pyinstaller" --noconfirm --clean AIKB-linux.spec > "$OUT/pyinstaller-$ARCH.log" 2>&1
 B=dist/AIKB
+"$VENV/bin/python" -B ../licenses.py build/AIKB-linux "$B/_internal/LICENSES.txt" | tee "$OUT/licenses-$ARCH.log"
 # installer: the renamed, kill-tested M0 controller, frozen so the user needs no python3
 ( cd controller && PATH="$VENV/bin:$PATH" PYTHON_BIN="$VENV/bin/python" bash scripts/linux/build_controller.sh "$RC/packaging/linux/build/installer" > "$OUT/controller-$ARCH.log" 2>&1 )
 cp -a build/installer "$B/installer"; cp install.sh "$B/install.sh"; chmod +x "$B/install.sh"

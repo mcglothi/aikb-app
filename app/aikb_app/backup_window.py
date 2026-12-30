@@ -1,6 +1,7 @@
 """Window-only backup, check, and restore actions for format 3 workspaces."""
 from __future__ import annotations
 
+from contextvars import copy_context
 import datetime as dt
 import errno
 from functools import wraps
@@ -8,7 +9,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from aikb_app import archive, convert as ws_convert, memory_store as memories, platform_dirs
+from aikb_app import archive, convert as ws_convert, memory_store as memories, platform_dirs, window_end
 from aikb_app.record_owner import OWNER_ERRORS, error_message
 from aikb_app.storage import ledger
 from aikb_app.storage.records import new_id
@@ -67,6 +68,8 @@ def _describe_problem(problem: dict[str, Any]) -> dict[str, str]:
 
 
 def backup_error_message(exc: Exception) -> str:
+    if isinstance(exc, platform_dirs.WorkspaceChanged):
+        return str(exc)
     if isinstance(exc, _WindowClosing):
         return "Cancelled because the AIKB window closed."
     if isinstance(exc, archive.WorkspaceChangedError):
@@ -135,6 +138,7 @@ class BackupOwner:
     def attach_backup_window(self, window: Any) -> None:
         state = self._backup_state()
         state["window"] = window
+        window_end.let_go(window)
         events = getattr(window, "events", None)
         closing = getattr(events, "closing", None)
         if closing is not None:
@@ -149,6 +153,7 @@ class BackupOwner:
     def cancel_backup_work(self) -> None:
         self.stop_history()
         self._backup_state()["closing"].set()
+        self.updates_install_cancel()
         signin = self.__dict__.get("_github_signin")
         if signin is not None:
             signin.cancel()
@@ -157,6 +162,7 @@ class BackupOwner:
         self.close_history()
         state = self._backup_state()
         state["closing"].set()
+        self.updates_install_cancel()
         with state["lock"]:
             worker = state["worker"]
         if worker is not None and worker.is_alive():
@@ -205,7 +211,7 @@ class BackupOwner:
             except BaseException as exc:
                 box["error"] = exc
 
-        thread = threading.Thread(target=target, name="aikb-backup-worker", daemon=False)
+        thread = threading.Thread(target=copy_context().run, args=(target,), name="aikb-backup-worker", daemon=False)
         with state["lock"]:
             state["worker"] = thread
         thread.start()
@@ -431,9 +437,9 @@ class BackupOwner:
         problem = platform_dirs.workspace_problem(Path(folder))
         if problem:
             return {"status": "error", "message": problem}
-        platform_dirs.remember_workspace(Path(folder))
-        return {"status": "ok", "message": "Close AIKB and open it again to use the new folder. Your assistants still use "
-                                           "the old one until you connect them again in the Assistants tab."}
+        from aikb_app import folder_change  # it imports modules that import this one
+        folder_change.choose_workspace(Path(folder))
+        return {"status": "ok", "message": "Close AIKB and open it again to use the new folder. Restart your assistants too."}
 
     @_backup_action
     def convert_preview(self) -> dict[str, Any]:

@@ -28,7 +28,7 @@ Memories you deleted are not here. To move to another AIKB, use a backup instead
 {missing}## The JSON file
 
 `memories` is a list. Each one has `id`, `scope` (such as `personal` or `work/apollo`), `text`, `changed` (when, in UTC) and
-`versions`, the oldest first, each with `text`, `scope` and `at`. Both can include a `topic`. A memory that two computers changed differently has
+`versions`, the oldest first, each with `text`, `scope` and `at`. Both can include a `topic`. Shared or tagged memories also list their `scopes` and `tags`. A memory that two computers changed differently has
 `"undecided": true`, and its `text` holds every open version.
 """
 
@@ -60,9 +60,20 @@ def _memories(root):
     for m in items:
         if m["text"] is None or "rejected" in m["reasons"]:  # the answer's reasons say so
             continue
-        past = [dict(text=h["entry"]["value"], scope=h["entry"].get("scope"), at=h["record"].get("created_at"), **memories.topic_fields(h["entry"].get("topic")))
-                for h in _in_order((details.get(m["memory"]) or {}).get("history", ())) if h["entry"].get("value") is not None and not h["dismissed"]]
+        past = []
+        for h in _in_order((details.get(m["memory"]) or {}).get("history", ())):
+            entry = h["entry"]
+            if entry.get("value") is None or h["dismissed"]:
+                continue
+            scopes = memories.scopes_of(entry)
+            version = dict(text=entry["value"], scope=scopes[0], at=h["record"].get("created_at"),
+                           **memories.topic_fields(entry.get("topic")))
+            if len(scopes) > 1:
+                version["scopes"] = list(scopes)
+            version.update({field: entry[field] for field in memories.TAG_FIELDS if field in entry})
+            past.append(version)
         one = dict(id=m["memory"], scope=m["scope"], text=m["text"], changed=m["date"], versions=past, **memories.topic_fields(m.get("topic")))
+        one.update({key: m[key] for key in ("scopes", "tags") if key in m})
         found.append(dict(one, undecided=True) if "disputed" in m["reasons"] else one)
     why = [r["message"] for r in answer["reasons"] if r["code"] != "disputed"]
     return sorted(found, key=lambda m: (m["scope"], m["changed"] or "", m["id"])), list(dict.fromkeys(why))
@@ -131,7 +142,14 @@ def write(root, parent, *, step=lambda phase: None):
             used.add(name.lower())
             lines = [f"# {scope}", ""]
             for m in rows:
+                labels = []
+                if len(m.get("scopes", ())) > 1:
+                    labels.append("Scopes " + ", ".join(m["scopes"]))
+                if m.get("tags"):
+                    labels.append("Tags " + ", ".join(m["tags"]))
                 lines.append("- " + (m["topic"] + ": " if m.get("topic") else "") + m["text"].replace("\n", "\n  ") + ("  \n  *Two computers changed this one differently, and it was not settled.*" if m.get("undecided") else ""))
+                if labels:
+                    lines.extend("  " + label for label in labels)
             _write(stage / "memories" / f"{name}.md", "\n".join(lines) + "\n")
         _write(stage / "memories.json", json.dumps(dict(format="aikb-export", version=1, exported=day, memories=found), indent=1, ensure_ascii=False) + "\n")
         gaps = [*missing, *(f"Left out: {one['path']}" for one in left_out)]

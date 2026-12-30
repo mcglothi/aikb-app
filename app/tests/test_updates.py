@@ -77,9 +77,9 @@ class ByItself(unittest.TestCase):
         self.assertEqual(app_settings.SettingsOwner().set_app_setting("update_check", often)["status"], "ok")
 
     def test_nobody_chose_or_said_no(self):
-        self.assertEqual(self.owner.updates_due(), {"status": "off"})
+        self.assertEqual(self.owner.updates_due(), {"status": "off", "can_install": False})
         self.choose("off")
-        self.assertEqual(self.owner.updates_due(), {"status": "off"})
+        self.assertEqual(self.owner.updates_due(), {"status": "off", "can_install": False})
         self.assertEqual(self.asked, 0)
 
     def test_as_often_as_chosen(self):
@@ -99,11 +99,11 @@ class ByItself(unittest.TestCase):
     def test_what_it_says(self):
         self.choose("daily")
         self.answer = ("new", "v2.0.0-rc.2")
-        self.assertEqual(self.owner.updates_due(), {"status": "new", "version": "2.0.0-rc.2"})
+        self.assertEqual(self.owner.updates_due(), {"status": "new", "version": "2.0.0-rc.2", "can_install": False})
         self.assertEqual(updates.UpdateOwner().updates_due()["status"], "new")  # remembered, not asked again
         self.assertEqual(self.asked, 1)
         with patch.object(updates, "VERSION", "2.0.0-rc.2"):
-            self.assertEqual(updates.UpdateOwner().updates_due(), {"status": "current"})
+            self.assertEqual(updates.UpdateOwner().updates_due(), {"status": "current", "can_install": False})
 
     def test_offline_keeps_what_it_knew_and_tries_again(self):
         self.choose("daily")
@@ -124,21 +124,21 @@ class ByItself(unittest.TestCase):
         for raw in ("", "[]", '{"at": true, "tag": null}', '{"at": "x", "tag": 3}', '{"at": 1e400, "tag": "v9.9.9"}', '{"at": %f, "tag": 7}' % self.now):
             with self.subTest(raw=raw):
                 updates._file().write_text(raw, encoding="utf-8")
-                self.assertEqual(self.owner.updates_due(), {"status": "current"})
+                self.assertEqual(self.owner.updates_due(), {"status": "current", "can_install": False})
 
     def test_a_finished_version_hears_nothing_of_betas_found_before(self):
         self.choose("monthly")
         self.answer = ("new", "v2.1.0-rc.1")
         self.assertEqual(self.owner.updates_due()["status"], "new")
         with patch.object(updates, "VERSION", "2.0.0"):
-            self.assertEqual(updates.UpdateOwner().updates_due(), {"status": "current"})
+            self.assertEqual(updates.UpdateOwner().updates_due(), {"status": "current", "can_install": False})
 
     def test_a_damaged_time_offline(self):
         self.choose("daily")
         self.answer = ("offline", None)
         for at in ("1e400", "NaN", "-Infinity", "9" * 400):
             updates._file().write_text('{"at": %s, "tag": "v9.9.9"}' % at, encoding="utf-8")
-            self.assertEqual(self.owner.updates_due(), {"status": "current"})
+            self.assertEqual(self.owner.updates_due(), {"status": "current", "can_install": False})
 
     def test_two_at_once_ask_one_time(self):
         self.choose("daily")

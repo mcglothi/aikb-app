@@ -52,6 +52,17 @@ class Words(test_always_line.Line):
         self.assertEqual(self.path("opencode").read_bytes(), b"Mine.\n")
         self.assertEqual(self.path("antigravity").read_bytes(), b"")
 
+    def test_restart_hints_only_for_apps_whose_words_changed(self):
+        self.on("antigravity", "opencode")
+        self.owner.told_save("opencode", "For you.")
+        pending = self.owner.restart_hints()["waiting"]
+        self.assertEqual([row["id"] for row in pending], ["opencode"])
+        self.owner.restart_dismiss(pending)
+        self.owner.told_save("opencode", "For you.")
+        self.assertEqual(self.owner.restart_hints()["waiting"], [])
+        self.owner.told_save("", "For all.")
+        self.assertEqual({row["id"] for row in self.owner.restart_hints()["waiting"]}, {"opencode", "antigravity"})
+
     def test_the_rest_stays_where_it_is(self):
         self.on("opencode")
         self.wrote("opencode", b"A\r\nB\r\n")

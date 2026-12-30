@@ -274,8 +274,8 @@ class Window(Base):
             self.picture("no-assistants")
             seen = "[...document.querySelectorAll('.item-box')].filter(b => b.checkVisibility()).length"
             self.assertEqual(self.cdp.eval(seen), 0)
-            self.assertTrue(self.cdp.eval("document.getElementById('none-connected').checkVisibility()"))
-            self.assertFalse(self.cdp.eval("Boolean(document.getElementById('test-assistant'))"))
+            self.assertEqual(self.cdp.eval("document.body.innerText.split('AIKB found no assistant apps').length"), 2)
+            self.assertFalse(self.cdp.eval("document.getElementById('assistant-test').checkVisibility()"))
             self.click("Look again")
             self.until("document.getElementById('toast').textContent.includes('Still no app')")
 

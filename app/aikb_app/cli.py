@@ -1,11 +1,12 @@
 """The packaged assistant CLI and window launcher."""
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from aikb_app.backend import Aikb2PreviewBackend
 from aikb_app.m1.mcp_adapter import AikbM1McpAdapter
-from aikb_app.platform_dirs import fill_default_dirs
+from aikb_app.platform_dirs import MissingWorkspace, fill_default_dirs, require_workspace
 
 
 def parse_args(argv=None):
@@ -36,12 +37,20 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     fill_default_dirs(args)
+    try:
+        require_workspace(Path(args.workspace).expanduser())
+    except MissingWorkspace as exc:
+        print(exc, file=sys.stderr)
+        return 2
     if args.cmd == "mcp":
         from aikb_app.m1.mcp_adapter import main as mcp_main
         return mcp_main(["--workspace", args.workspace, "--staging", args.staging, "--assistant", args.assistant])
     if args.cmd in ("propose", "list", "search"):
         try:
             adapter = AikbM1McpAdapter(Path(args.workspace), Path(args.staging), args.assistant)
+        except MissingWorkspace as exc:
+            print(exc, file=sys.stderr)
+            return 2
         except ValueError:
             print("Not accepted: invalid assistant or workspace")
             return 1
@@ -54,7 +63,11 @@ def main(argv=None):
                                                     domain=args.domain or None, project=args.project or None)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("status") == "ok" else 4
-    backend = Aikb2PreviewBackend(Path(args.workspace), Path(args.staging), Path(args.state))
+    try:
+        backend = Aikb2PreviewBackend(Path(args.workspace), Path(args.staging), Path(args.state), create=False)
+    except MissingWorkspace as exc:
+        print(exc, file=sys.stderr)
+        return 2
     if args.cmd == "desktop":
         from aikb_app.app import launch_desktop
         if args.theme:

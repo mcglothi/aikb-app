@@ -28,7 +28,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from aikb_app import agent_messages, device_grants, inbox, legacy_markdown, meld, memory_store, semantic
+from aikb_app import agent_messages, device_grants, inbox, legacy_markdown, meld, memory_store, platform_dirs, semantic
 from aikb_app.m1.identity import claim_key, item_key, revision_key, slot_key, statement_key
 from aikb_app.m1.screening import (
     ALLOWED_DOMAINS,
@@ -160,6 +160,7 @@ class AikbM1Service:
         staging_dir: Path,
         *,
         workspace_id: str | None = None,
+        create: bool = True,
     ) -> None:
         self.workspace_dir = Path(workspace_dir).expanduser().resolve()
         self.staging_dir = Path(staging_dir).expanduser().resolve()
@@ -172,7 +173,9 @@ class AikbM1Service:
         ):
             raise ValueError("staging_dir must be strictly outside workspace_dir")
 
-        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        platform_dirs.require_workspace(self.workspace_dir)
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         (self.staging_dir / "pending").mkdir(parents=True, exist_ok=True)
 
@@ -180,7 +183,8 @@ class AikbM1Service:
         self.meta_dir = self.workspace_dir / ".aikb"
         self.workspace_meta_path = self.meta_dir / "workspace.json"
         self.grants_path = self.meta_dir / "grants.json"
-        if memory_store.is_format3(self.workspace_dir):
+        self.records_workspace = memory_store.is_format3(self.workspace_dir)
+        if self.records_workspace:
             # Keep damaged format 3 workspaces on the record recall path.
             existing = {"format_version": 3}
         else:
@@ -189,12 +193,12 @@ class AikbM1Service:
         if self.legacy_1x:
             self.workspace_id = "legacy-1x"
             return
-        self.meta_dir.mkdir(parents=True, exist_ok=True)
+        self.meta_dir.mkdir(exist_ok=True)
         self.workspace_id = self._ensure_workspace_meta(workspace_id)
         inbox.grant_lock(type(self)._ensure_grants)(self)
 
     def _ensure_workspace_meta(self, requested_id: str | None) -> str:
-        if memory_store.is_format3(self.workspace_dir):
+        if self.records_workspace:
             try:
                 return str(self._read_meta().get("workspace_id") or "format-3")
             except (OSError, ValueError, AttributeError):
@@ -973,6 +977,7 @@ class AikbM1Service:
         _atomic_write_text(receipt_path, "\n".join(fm_lines))
         return receipt_id, receipt_path
 
+    @inbox.grant_lock
     def apply_preview(
         self,
         preview_id: str,
@@ -1159,6 +1164,7 @@ class AikbM1Service:
 
     # ---------------- Correction & Undo ----------------
 
+    @inbox.grant_lock
     def correct_memory(
         self,
         claim_id: str,
@@ -1242,6 +1248,7 @@ class AikbM1Service:
             "receipt_file": receipt_path.relative_to(self.workspace_dir).as_posix(),
         }
 
+    @inbox.grant_lock
     def undo_receipt(self, receipt_id: str) -> dict[str, Any]:
         """Undo a prior decision receipt.
 
@@ -1411,7 +1418,13 @@ class AikbM1Service:
 
         Returns a staged preview requiring explicit user approval.
         """
-        if memory_store.is_format3(self.workspace_dir):
+        records = memory_store.is_format3(self.workspace_dir)
+        if not self.workspace_dir.is_dir():
+            try:
+                platform_dirs.require_save(self.workspace_dir)
+            except platform_dirs.MissingWorkspace as exc:
+                return {"status": "denied", "reason": str(exc)}
+        if records:
             message, error = inbox.propose(self, assistant_id, domain + ("/" + project if project else ""), value)
             return {"status": "denied" if error else "ok", "display_message": message}
         meta = self._read_meta()
@@ -1443,6 +1456,10 @@ class AikbM1Service:
                 "assistant": assistant_id,
                 "reason": f"Assistant '{assistant_id}' is not authorized to write to project '{project}'.",
             }
+        try:
+            platform_dirs.require_current(self.workspace_dir)
+        except platform_dirs.WorkspaceChanged as exc:
+            return {"status": "denied", "reason": str(exc)}
         if inbox.old_format_waiting(self.staging_dir / "pending", assistant_id) >= inbox.LIMIT:
             return {"status": "denied", "assistant": assistant_id, "reason": "Too many suggestions are waiting for review."}
         prev = self.preview_typed(

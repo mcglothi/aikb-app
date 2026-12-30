@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
+from collections import Counter
 import errno
 import hashlib
 import json
@@ -13,14 +14,17 @@ import time
 import threading
 import tempfile
 
-from aikb_app import filelock, legacy_markdown, platform_dirs
+from aikb_app import filelock, legacy_markdown, memory_sources, platform_dirs
+from aikb_app.scope_names import Said
 from aikb_app.storage import Store, tips
 from aikb_app.storage.ledger import ReviewRequired, content, is_link, sync_dir, workspace_in, write_file
-from aikb_app.storage.records import EXT, ID, REVISION, SCOPE, candidate, encode, new_id, read, topic_fields
+from aikb_app.storage.records import EXT, ID, REVISION, SCOPE, LATEST_VERSION, TAG_FIELDS, candidate, candidate_fields, candidates_of, encode, new_id, read, scopes_of, tag_key, topic_fields
 
-tips.git_program = lambda: filelock.git_executable() or "git"
+tips.git_program = lambda: filelock.git_executable()
 
 WORDS = {
+    "access_changed": "This change was interrupted, and assistant access has changed since. Check who can read these memories, then finish or discard it.",
+    "write_access_denied": "This assistant no longer has permission to propose in this scope.",
     "upgrading": "AIKB is being upgraded, or taken back to 1.x. Open the AIKB window to finish that first.",
     "disputed": "Two versions of this memory disagree. Open it and choose which one is right.",
     "rejected": "A memory still contains text that you rejected. Open it to edit or delete it.",
@@ -152,6 +156,16 @@ def local_dir(workspace):
     return default
 
 
+def local_origin(workspace):
+    """Keep older device-local files keyed by the same path after a move."""
+    marker = local_dir(workspace) / "location.json"
+    with suppress(OSError, ValueError, AttributeError, TypeError):
+        origin = json.loads(marker.read_bytes()).get("origin")
+        if isinstance(origin, str):
+            return Path(origin)
+    return Path(workspace).resolve()
+
+
 _stores = {}
 _stores_lock = threading.Lock()
 
@@ -163,6 +177,7 @@ def _directory_id(path):
 
 def _store(workspace):
     workspace = Path(workspace).resolve()
+    platform_dirs.require_workspace(workspace)
     folder = workspace / "_records"
     with _stores_lock:
         try:
@@ -199,10 +214,20 @@ def _store(workspace):
             store = cached[1]
         # Remember moves without making reads depend on writing app data.
         location = local / "location.json"
-        raw = json.dumps(_location(workspace, workspace_id)).encode("utf-8")
-        with suppress(OSError):
-            if not location.exists() or location.read_bytes() != raw:
-                _atomic_write(location, raw)
+        current = _location(workspace, workspace_id)
+        current["origin"] = str(workspace)
+        with suppress(OSError, ValueError, AttributeError, TypeError):
+            previous = json.loads(location.read_bytes())
+            if previous.get("workspace") == workspace_id and isinstance(previous.get("origin"), str):
+                current["origin"] = previous["origin"]
+        raw = json.dumps(current).encode("utf-8")
+        with suppress(OSError, Unavailable):
+            if not current["directory"][1] or (location.exists() and location.read_bytes() == raw):
+                return store
+            with _app_lock(local, wait=False):
+                if (_directory_id(workspace) == identity[0] == tuple(current["directory"])
+                        and _workspace_id(workspace) == workspace_id):
+                    _atomic_write(location, raw)
         return store
 
 
@@ -293,11 +318,22 @@ def _finish(store, only=None, *, retry=False):
             continue
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
+            parts = record["records"] if "records" in record else [record]
             # Do not publish an intent after the device has lost withdrawal history.
             answer = store.recall(())
             if any(r.code == "history_lost" for r in answer.reasons):
                 raise Unavailable("history_lost")
-            store.save(record)
+            if "records" in record:
+                left = [part for part in parts if not _is_here(store, part)]
+                if len(left) == len(parts) and not retry:
+                    parts = []  # none of it was saved, so it never happened
+                elif not retry and record.get("grants") != _grants_now(record):
+                    raise Unavailable("access_changed")
+                else:
+                    for part in left:
+                        store.check_save(part)
+            for part in parts:
+                store.save(part)
             _remove_prepared(path)
             continue
         except ReviewRequired as exc:
@@ -317,10 +353,11 @@ def _finish(store, only=None, *, retry=False):
 
 
 @contextmanager
-def _open(workspace, *, save=False):
+def _open(workspace, *, save=False, check_current=True):
     store = _store(workspace)
     if save:
         with _app_lock(store.local, wait=True):
+            platform_dirs.require_save(store.root)
             if upgrading(workspace):
                 raise Unavailable("upgrading")
             _finish(store)
@@ -330,11 +367,12 @@ def _open(workspace, *, save=False):
         if any(_why(p) == "unfinished" for p in _prepared(store.local)):
             with suppress(OSError, Unavailable):
                 with _app_lock(store.local, wait=False):
+                    (platform_dirs.require_save if check_current else platform_dirs.require_workspace)(store.root)
                     _finish(store)
         yield store
 
 
-def unfinished(workspace):
+def unfinished(workspace, *, check_current=True):
     """Owner-only pending intents, including ones that could not be decoded."""
     local = local_dir(workspace)
     reasons = {}
@@ -343,6 +381,7 @@ def unfinished(workspace):
         try:
             store = _store(workspace)
             with _app_lock(local, wait=False):
+                (platform_dirs.require_save if check_current else platform_dirs.require_workspace)(store.root)
                 reasons = _finish(store)
         except Unavailable as exc:
             fallback = str(exc)
@@ -352,8 +391,8 @@ def unfinished(workspace):
     for path in _prepared(local):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
-            entry = record["entries"][0]
-            text, scope, kind, topic = entry.get("value"), entry.get("scope"), entry["kind"], entry.get("topic", "")
+            entry = (record["records"][0] if "records" in record else record)["entries"][0]
+            text, scope, kind, topic = entry.get("value"), next(iter(scopes_of(entry)), None), entry["kind"], entry.get("topic", "")
         except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
             text = scope = kind = topic = None
         why = reasons.get(path, _why(path))
@@ -367,6 +406,7 @@ def discard_unfinished(workspace, pending_id=None):
     if not local.exists():
         return
     with _app_lock(local, wait=True):
+        platform_dirs.require_save(Path(workspace).resolve())
         for path in _prepared(local):
             if pending_id is None or path.stem == pending_id:
                 _remove_prepared(path)
@@ -375,6 +415,7 @@ def discard_unfinished(workspace, pending_id=None):
 def retry_unfinished(workspace, pending_id):
     store = _store(workspace)
     with _app_lock(store.local, wait=True):
+        platform_dirs.require_save(store.root)
         if upgrading(workspace):
             return {"status": "error", "message": WORDS["upgrading"]}
         path = next((p for p in _prepared(store.local) if p.stem == pending_id), None)
@@ -400,13 +441,15 @@ def create_workspace(workspace):
 ALREADY_HAVE = "You already have this"
 
 
-def _save(store, record, step):
+def _save(store, record, step, *, guard=None):
     raw = encode(record)  # validate before recording a durable intent
     prepared = store.local / f"prepared-{record['nonce']}.json"
     temp = prepared.with_suffix(".tmp")
     item = read("", raw, record["workspace"])
     placed = False
     try:
+        if guard is not None:
+            return store.save(record, step=step, guard=guard)
         step("before_prepare")
         write_file(temp, json.dumps(record, ensure_ascii=False).encode("utf-8"))
         step("prepare_flushed")
@@ -463,18 +506,55 @@ def _make(store, *entries, **fields):
     return store.make(*entries, created_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **fields)
 
 
-def add(workspace, scope, text, *, topic=None, step=lambda phase: None, with_revision=False, **fields):
+def _scopes(scope):
+    values = [scope] if isinstance(scope, str) else scope
+    if (not isinstance(values, (list, tuple, set, frozenset)) or not values
+            or not all(isinstance(s, str) and SCOPE.fullmatch(s) for s in values)):
+        raise ValueError("Invalid scopes")
+    return sorted(set(values))
+
+
+def add(workspace, scope, text, *, tags=None, topic=None, step=lambda phase: None, with_revision=False, **fields):
     """Add an independent memory and return its ID."""
+    scopes = _scopes(scope)
+    if tags is not None:
+        fields["tags_add"] = tags
     with _open(workspace, save=True) as store:
-        record = _make(store, dict(kind="add", memory=new_id(), scope=scope, value=text, **topic_fields(topic), **fields))
-        entry = record["entries"][0]
-        key = candidate(record["workspace"], scope, text)
-        if store.has_text(scope, text):
+        workspace_id = _workspace_id(workspace)
+        duplicates = [s for s in scopes if store.has_text(s, text)]
+        if duplicates:
+            if len(scopes) > 1:
+                raise ValueError("A destination scope already has this text. Review the scopes before saving.")
             return ALREADY_HAVE
-        entry.setdefault("candidate", key)
-        memory = entry["memory"]
+        keys = {s: candidate(workspace_id, s, text) for s in scopes}
+        for key, value in candidate_fields(scopes, keys).items():
+            fields.setdefault(key, value)
+        memory = new_id()
+        record = _make(store, dict(kind="add", memory=memory, scopes=scopes, value=text, **topic_fields(topic), **fields))
         ref = _save(store, record, step)
         return (memory, ref + ":0") if with_revision else memory
+
+
+def _sourced_tip(detail):
+    return max((h for h in detail["history"] if h["revision"] in detail["tips"] and h["entry"].get("source")),
+               key=lambda h: (h["record"].get("created_at") or "", h["revision"]), default=None)
+
+
+def _replace_entry(detail, memory, text, topic, fields, workspace_id):
+    tips = detail["tips"]
+    current = next(h["entry"] for h in detail["history"] if h["revision"] in tips)
+    entry = dict(kind="replace", memory=memory, scopes=list(scopes_of(current)), value=text, parents=tips,
+                 **topic_fields(current.get("topic") if topic is None else topic))
+    sourced = _sourced_tip(detail)
+    if sourced:
+        entry.update(memory_sources.fields(sourced["entry"]))
+    entry.update(fields)
+    entry.update({k: current[k] for k in ("candidate", "candidates") if k in current})
+    if len(entry["scopes"]) > 1 and not current.get("candidates"):
+        # Early v5 records inferred the candidates from the old text.
+        entry.pop("candidate", None)
+        entry.update(candidate_fields(entry["scopes"], candidates_of(workspace_id, current)))
+    return entry
 
 
 def replace(workspace, memory, text, *, topic=None, step=lambda phase: None, expected=None, with_revision=False, **fields):
@@ -483,34 +563,75 @@ def replace(workspace, memory, text, *, topic=None, step=lambda phase: None, exp
         detail = store.details(memory)
         if not detail or detail["value"] is None:
             raise ValueError("Memory is not available for replacement")
-        tips = store.tip(memory)
-        if expected is not None and tips != expected:
+        if expected is not None and detail["tips"] != expected:
             raise ValueError("Memory changed since preview; refresh and try again")
-        current = next(h["entry"] for h in detail["history"] if h["revision"] in tips)
-        entry = dict(kind="replace", memory=memory, scope=current["scope"], value=text, parents=tips, **topic_fields(current.get("topic") if topic is None else topic), **fields)
-        if "candidate" in current:
-            entry["candidate"] = current["candidate"]
+        entry = _replace_entry(detail, memory, text, topic, fields, _workspace_id(workspace))
         ref = _save(store, _make(store, entry), step)
         return (memory, ref + ":0") if with_revision else memory
 
 
-def settle(workspace, memory, text, scope, *, expected, topic=None, step=lambda phase: None):
+def confirm_source(workspace, memory, expected, revision):
+    with _open(workspace, save=True) as store:
+        detail = store.details(memory)
+        if not detail or detail["value"] is None or detail["tips"] != expected:
+            raise ValueError("This memory changed. Open it again.")
+        latest = _sourced_tip(detail)
+        if not latest:
+            raise ValueError("The original is no longer there.")
+        source = latest["entry"]["source"]
+        current, _ = memory_sources.Reader(workspace).inspect(source)
+        if current is None:
+            raise ValueError("The original is no longer there.")
+        if current != revision or current == source.get("revision"):
+            raise ValueError("The note changed. Open the memory again.")
+        entry = dict(latest["entry"], kind="replace", parents=expected, source=dict(source, revision=current))
+        for field in TAG_FIELDS:
+            entry.pop(field, None)
+        return _save(store, _make(store, entry), lambda phase: None) + ":0"
+
+
+def settle(workspace, memory, text, scope, *, expected, topic=None, step=lambda phase: None,
+           service=None, preview=False, confirmation=None):
     """The owner chooses what a memory in conflict says. The record cites everything it settles."""
     with _open(workspace, save=True) as store:
         detail = store.details(memory)
         if not detail or detail["tips"] != expected:
             raise ValueError("Memory changed since preview; refresh and try again")
-        if scope not in {h["entry"].get("scope") for h in detail["history"]}:
-            raise ValueError("Choose a scope that this memory has had")
+        scopes = _scopes(scope)
+        if not set(scopes) <= {s for h in detail["history"] for s in scopes_of(h["entry"])}:
+            raise ValueError("Choose scopes that this memory has had")
         if topic is None and text is not None:
             labels = {h["entry"].get("topic", "") for h in detail["history"]
-                      if h["revision"] in expected and h["entry"].get("value") == text and h["entry"]["scope"] == scope}
+                      if h["revision"] in expected and h["entry"].get("value") == text and scopes_of(h["entry"]) == tuple(scopes)}
             if len(labels) > 1:
                 raise ValueError("Choose a topic for this memory.")
             topic = next(iter(labels), "")
         entry = store.outstanding(memory, text, scope)
         entry.update(topic_fields(topic))
-        return _save(store, _make(store, entry), step) + ":0"
+        if text is not None:
+            choices = [h for h in detail["history"] if h["revision"] in expected and
+                       h["entry"].get("value") == text and scopes_of(h["entry"]) == tuple(scopes)]
+            if choices:
+                entry.update(memory_sources.fields(max(choices, key=lambda h: (h["record"].get("created_at") or "", h["revision"]))["entry"]))
+        record = _make(store, entry)
+        guard = None
+        if record["version"] == LATEST_VERSION or preview or confirmation is not None:
+            if service is None:
+                if record["version"] == LATEST_VERSION:
+                    raise ValueError("Current device grants are needed to resolve a shared memory")
+            else:
+                shares = store.affected(record, scopes=True)
+                before, after = shares.get(memory, ((), ()))
+                result, snapshot = _scope_preview(service, store, {memory: detail}, {memory: after},
+                                                  before={memory: before})
+                token = hashlib.sha256(json.dumps([result["confirmation"], record["entries"]], sort_keys=True).encode()).hexdigest()
+                result["confirmation"] = token
+                if preview:
+                    return result
+                if (before != after or confirmation is not None) and confirmation != token:
+                    return dict(result, status="confirmation_required")
+                guard = _grant_guard(service, snapshot)
+        return _save(store, record, step, guard=guard) + ":0"
 
 
 def delete(workspace, memory, *, step=lambda phase: None, expected=None):
@@ -521,7 +642,7 @@ def delete(workspace, memory, *, step=lambda phase: None, expected=None):
         if expected is not None and detail["tips"] != expected:
             raise ValueError("Memory changed since preview; refresh and try again")
         current = next(h["entry"] for h in detail["history"] if h["revision"] in detail["tips"])
-        entry = dict(kind="delete", memory=memory, scope=current["scope"], parents=detail["tips"])
+        entry = dict(kind="delete", memory=memory, scopes=list(scopes_of(current)), parents=detail["tips"])
         return _save(store, _make(store, entry), step) + ":0"
 
 
@@ -549,17 +670,20 @@ def change_many(workspace, rows, scope=None, *, step=lambda phase: None):
                 continue
             tips = detail["tips"]
             current = [h["entry"] for h in detail["history"] if h["revision"] in tips]
-            states = [{k: v for k, v in entry.items() if k not in ("kind", "parents")} for entry in current]
-            if not states or any(state != states[0] for state in states[1:]) or states[0]["scope"] == scope:
+            states = [{k: v for k, v in entry.items() if k not in ("kind", "parents", *TAG_FIELDS)} for entry in current]
+            if not states or any(state != states[0] for state in states[1:]) or scopes_of(states[0]) == (scope,):
                 continue
-            seen.add(mid)
             if scope is None:
-                entries.append(dict(kind="delete", memory=mid, scope=states[0]["scope"], parents=tips))
+                entries.append(dict(kind="delete", memory=mid, scopes=list(scopes_of(states[0])), parents=tips))
             else:
+                if any(h["record"]["version"] == LATEST_VERSION for h in detail["history"] if "memory" in h["entry"]):
+                    continue  # shared memories use the scope preview
                 moved = dict(states[0], kind="resolve", scope=scope, parents=tips)
+                moved.pop("scopes", None)
                 if "candidate" in moved:
                     moved["candidate"] = candidate(workspace_id, scope, moved["value"])
                 entries.append(moved)
+            seen.add(mid)
 
         # The existing record format allows eight memory tags per file. Each file
         # is published atomically, and normal Git sync saves them together.
@@ -591,6 +715,289 @@ def _save_many_record(store, entries, step):
     return []
 
 
+def _edit_details(store, rows):
+    if (not isinstance(rows, list) or not rows or len(rows) > BULK_LIMIT
+            or any(not isinstance(row, dict) or not isinstance(row.get("memory"), str)
+                   or not ID.fullmatch(row["memory"]) for row in rows)):
+        raise ValueError("Invalid memory selection")
+    expected = {row["memory"]: row.get("expected") for row in rows}
+    details = store.details_many(expected)
+    if len(expected) != len(rows) or any(
+            not (detail := details.get(mid)) or detail["tips"] != tips
+            or detail["active_tips"] != tips or detail["value"] is None
+            for mid, tips in expected.items()):
+        raise ValueError("Memory changed since preview; refresh and try again")
+    return details, expected
+
+
+def _edit_entry(detail):
+    current = next(h["entry"] for h in detail["history"] if h["revision"] in detail["tips"])
+    return {k: v for k, v in current.items() if k not in TAG_FIELDS} | {
+        "kind": "replace", "parents": detail["tips"]}
+
+
+def _edit_records(store, entries, reason):
+    """Use the existing multipart envelope to give a large edit one Undo."""
+    chunks = []
+    size = _bulk_file(store.folder)
+    while entries:
+        count = min(size, len(entries))
+        while True:
+            record = _make(store, *entries[:count], basis={"reason": reason})
+            try:
+                encode(record | {"operation": {"id": "a" * 26, "part": BULK_LIMIT, "of": BULK_LIMIT}})
+            except ValueError:
+                if count == 1:
+                    raise
+                count //= 2
+            else:
+                chunks.append(record)
+                break
+        entries = entries[count:]
+    if len(chunks) > 1:
+        operation = new_id()
+        for part, record in enumerate(chunks, 1):
+            record["operation"] = dict(id=operation, part=part, of=len(chunks))
+    return chunks
+
+
+def _is_here(store, record):
+    return (store.folder / read("", encode(record), record["workspace"]).name).exists()
+
+
+def _grants_now(plan):
+    """What this device's assistants may read, as a digest, for an edit that changes who can read something."""
+    if not plan.get("grants_path"):
+        return None
+    try:
+        return hashlib.sha256(Path(plan["grants_path"]).read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return ""
+
+
+def _save_parts(store, records, expected, guard):
+    """Several files for one edit. After a crash or a full disk the next start finishes the rest."""
+    prepared = store.local / f"prepared-{records[0]['nonce']}.json"
+
+    def ready():
+        guard()
+        plan = {"records": records, "grants_path": getattr(guard, "grants_path", None)}
+        plan["grants"] = _grants_now(plan)
+        _atomic_write(prepared, json.dumps(plan, ensure_ascii=False).encode("utf-8"))
+    try:
+        revisions = store.save_edits(records, expected, ready)
+    except Exception:
+        with suppress(OSError):
+            if not any(_is_here(store, record) for record in records):
+                _remove_prepared(prepared)  # nothing was saved, so nothing may follow later; _finish makes sure
+        raise
+    with suppress(OSError):  # all of it is saved; doing it again would change nothing
+        _remove_prepared(prepared)
+    return revisions
+
+
+def _save_edits(store, entries, reason, expected, guard=lambda: None):
+    with store.prepare_many():
+        records = _edit_records(store, entries, reason)
+    if not records:
+        return dict(status="ok", count=0, revisions=[], revision=None)
+    if len(records) == 1:
+        revisions = store.save_edits(records, expected, guard)
+    else:
+        revisions = _save_parts(store, records, expected, guard)
+    return dict(status="ok", count=len(revisions), revisions=revisions,
+                revision=revisions[0] if revisions else None)
+
+
+def set_tags(workspace, memory, expected, *, add=(), remove=()):
+    return set_tags_many(workspace, [dict(memory=memory, expected=expected)], add=add, remove=remove)
+
+
+def set_tags_many(workspace, rows, *, add=(), remove=()):
+    from aikb_app.storage.records import _user_tags
+    if not all(isinstance(labels, (list, tuple)) for labels in (add, remove)):
+        raise ValueError("Invalid tags")
+    add, remove = list(add), list(remove)
+    if (any(labels and not _user_tags(labels) for labels in (add, remove))
+            or set(map(tag_key, add)) & set(map(tag_key, remove))):
+        raise ValueError("Invalid tags")
+    with _open(workspace, save=True) as store:
+        details, expected = _edit_details(store, rows)
+        entries = []
+        for detail in details.values():
+            current = {tag_key(label): label for label in detail["tags"]}
+            adds = [label for label in add if tag_key(label) not in current]
+            removes = [label for label in remove if tag_key(label) in current]
+            if adds or removes:
+                entries.append(dict(_edit_entry(detail), tags_add=adds, tags_remove=removes))
+        return _save_edits(store, entries, "edit tags", expected)
+
+
+def _grant_snapshot(service):
+    # Replacing the file also invalidates a preview if a grant was withdrawn and restored.
+    path = getattr(service, "grants_path", None)
+    with suppress(OSError):
+        if path is not None:
+            info = path.stat()
+            return read_grants(service), (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+    return read_grants(service), None
+
+
+def _scope_preview(service, store, details, destinations, *, before=None):
+    snapshot = _grant_snapshot(service)
+    grants, _ = snapshot
+    changes, totals = {}, {}
+    for mid, after in sorted(destinations.items()):
+        old = scopes_of(_edit_entry(details[mid])) if before is None else before[mid]
+        gains, losses = [], []
+        for assistant, grant in sorted(grants.items()):
+            had, has = bool(permitted_scopes(grant, old)), bool(permitted_scopes(grant, after))
+            if had != has:
+                (gains if has else losses).append(assistant)
+                totals.setdefault(assistant, dict(gains=0, losses=0))["gains" if has else "losses"] += 1
+        changes[mid] = dict(before=list(old), after=list(after), gains=gains, losses=losses)
+    state = {mid: detail["tips"] for mid, detail in details.items()}
+    token = hashlib.sha256(json.dumps([str(store.local), _workspace_id(store.root), state, changes, snapshot],
+                                     sort_keys=True).encode()).hexdigest()
+    return dict(status="ok", computer="this computer", changes=changes, assistants=totals, confirmation=token), snapshot
+
+
+def _scope_entries(store, details, destinations, skipped=None):
+    """With a list for skipped, memories that cannot move are left as they are and named there."""
+    entries, added = [], set()
+    workspace_id = _workspace_id(store.root)
+    with store.prepare_many():
+        for mid, detail in details.items():
+            entry = _edit_entry(detail)
+            scopes = destinations[mid]
+            new = set(scopes) - set(scopes_of(entry))
+            if not new and tuple(scopes) == scopes_of(entry):
+                continue
+            keys = {candidate(workspace_id, scope, entry["value"]) for scope in new}
+            taken = keys & added or any(store.has_text(scope, entry["value"], except_memory=mid) for scope in new)
+            rejected = any(store.rejection_refs(entry["value"], scope, None) for scope in new)
+            if skipped is not None and (taken or rejected):
+                skipped.append(mid)
+                continue
+            if taken:
+                raise ValueError("A destination scope already has this text. Review the scopes before saving.")
+            if rejected:
+                raise ValueError("A destination scope has rejected this text. Review the rejection before saving.")
+            moved = store.outstanding(mid, entry["value"], scopes)
+            for field in ("scope", "scopes", "candidate", "candidates"):
+                entry.pop(field, None)
+            entries.append(dict(entry, **moved))
+            added.update(keys)
+    return entries
+
+
+def _tag_changes(labels, add, remove):
+    current = set(map(tag_key, labels))
+    fields = dict(tags_add=[t for t in add if tag_key(t) not in current], tags_remove=[t for t in remove if tag_key(t) in current])
+    return fields if any(fields.values()) else {}
+
+
+def _add_tag_changes(entries, details, changes):
+    """Put tag changes into the same entries as a scope change, so one Undo covers both."""
+    by_memory = {e["memory"]: e for e in entries}
+    for mid, fields in changes.items():
+        if any(fields.values()):
+            by_memory[mid] = by_memory.get(mid) or _edit_entry(details[mid])
+            by_memory[mid] = dict(by_memory[mid], **fields)
+    return list(by_memory.values())
+
+
+def edit_labels(service, rows, *, scopes_add=(), scopes_remove=(), tags_add=(), tags_remove=(), confirmation=None, save=False):
+    """Tags and scopes of one or many memories, each keeping what the owner did not touch."""
+    from aikb_app.storage.records import _user_tags
+    lists = scopes_add, scopes_remove, tags_add, tags_remove
+    if not all(isinstance(one, (list, tuple)) for one in lists):
+        raise ValueError("Invalid tags or scopes")
+    scopes_add, scopes_remove, tags_add, tags_remove = map(list, lists)
+    if (any(not isinstance(s, str) or not SCOPE.fullmatch(s) for s in scopes_add + scopes_remove)
+            or set(scopes_add) & set(scopes_remove)
+            or set(map(tag_key, tags_add)) & set(map(tag_key, tags_remove))):
+        raise ValueError("Invalid tags or scopes")
+    if any(tags and not _user_tags(tags) for tags in (tags_add, tags_remove)):
+        raise Said("A tag has up to 40 characters, on one line.")
+    with _open(service.workspace_dir, save=True) as store:
+        details, expected = _edit_details(store, rows)
+        destinations = {mid: sorted((set(scopes_of(_edit_entry(d))) | set(scopes_add)) - set(scopes_remove)) for mid, d in details.items()}
+        if not all(destinations.values()):
+            raise Said("Each memory needs at least one scope.")
+        moved = any(tuple(after) != scopes_of(_edit_entry(details[mid])) for mid, after in destinations.items())
+        preview, snapshot = _scope_preview(service, store, details, destinations)
+        used, labels = Counter(), {}
+        for detail in details.values():
+            for label in detail["tags"]:
+                used[tag_key(label)] += 1
+                labels.setdefault(tag_key(label), label)
+        preview.update(moved=moved, tags=[dict(tag=labels[k], count=used[k]) for k in sorted(used)])
+        if not save:
+            return preview
+        if moved and confirmation != preview["confirmation"]:
+            return dict(preview, status="confirmation_required")
+        skipped = []
+        entries = _scope_entries(store, details, destinations, skipped if len(details) > 1 else None) if moved else []
+        entries = _add_tag_changes(entries, details, {mid: _tag_changes(d["tags"], tags_add, tags_remove)
+                                                      for mid, d in details.items() if mid not in skipped})
+        if not entries:
+            return dict(status="ok", count=0, revisions=[], revision=None, skipped=len(skipped))
+        saved = _save_edits(store, entries, "edit scopes" if moved else "edit tags", expected,
+                            _grant_guard(service, snapshot) if moved else lambda: None)
+        return dict(saved, skipped=len(skipped))
+
+
+def _scope_edit(service, rows, scopes, confirmation, *, save):
+    scopes = _scopes(scopes)
+    with _open(service.workspace_dir, save=True) as store:
+        details, expected = _edit_details(store, rows)
+        destinations = dict.fromkeys(details, scopes)
+        preview, snapshot = _scope_preview(service, store, details, destinations)
+        if not save:
+            return preview
+        if confirmation != preview["confirmation"]:
+            return dict(preview, status="confirmation_required")
+        entries = _scope_entries(store, details, destinations)
+        return _save_edits(store, entries, "edit scopes", expected, _grant_guard(service, snapshot))
+
+
+def _grant_guard(service, snapshot):
+    def check():
+        if _grant_snapshot(service) != snapshot:
+            raise ValueError("Assistant access changed. Preview the scope change again.")
+    check.grants_path = str(path) if (path := getattr(service, "grants_path", None)) is not None else None
+    return check
+
+
+def preview_scopes(service, memory, expected, scopes):
+    return preview_scopes_many(service, [dict(memory=memory, expected=expected)], scopes)
+
+
+def preview_scopes_many(service, rows, scopes):
+    return _scope_edit(service, rows, scopes, None, save=False)
+
+
+def set_scopes(service, memory, expected, scopes, *, confirmation):
+    return set_scopes_many(service, [dict(memory=memory, expected=expected)], scopes, confirmation=confirmation)
+
+
+def set_scopes_many(service, rows, scopes, *, confirmation):
+    return _scope_edit(service, rows, scopes, confirmation, save=True)
+
+
+def _latest_of(parents, history):
+    """These parents without the ones that another of them already came after."""
+    known = {h["revision"]: h["entry"].get("parents", ()) for h in history}
+    older, pending = set(), [p for r in parents for p in known.get(r, ())]
+    while pending:
+        revision = pending.pop()
+        if revision not in older:
+            older.add(revision)
+            pending.extend(known.get(revision, ()))
+    return set(parents) - older
+
+
 def _earlier(entry, basis, history):
     """What a memory was before this change: its earlier entry, or None. Raises ValueError if that is unclear."""
     parents = entry.get("parents", ())
@@ -603,8 +1010,8 @@ def _earlier(entry, basis, history):
         raise ValueError("An earlier version is unavailable")
     # An undo that also settled a rejection cites older versions too. Before it stood the change it undid.
     undone = previous.get(basis.get("reason", "").removeprefix("undo "))
-    values = [{k: v for k, v in e.items() if k not in ("kind", "parents")}
-              for e in ([undone] if undone else previous.values())]
+    values = [{k: v for k, v in e.items() if k not in ("kind", "parents", *TAG_FIELDS)}
+              for e in ([undone] if undone else [previous[r] for r in sorted(_latest_of(previous, history))])]
     if any(v != values[0] for v in values[1:]):
         raise ValueError("Earlier versions disagree; choose a version first")
     return values[0]
@@ -621,7 +1028,7 @@ def can_undo(change, history):
 
 
 def _undo_plan(store, revision):
-    if not REVISION.fullmatch(revision):
+    if not isinstance(revision, str) or not REVISION.fullmatch(revision):
         raise ValueError("Invalid revision")
     ref, _, number = revision.partition(":")
     record, active, details_by_id = store.undo_details(revision)
@@ -658,14 +1065,15 @@ def _undo_plan(store, revision):
             return {"status": "already_undone"}, None
         changed = detail["tips"] != [revision]
         prior = _earlier(target, record["basis"], history)
+        reversed_tags = {k: v for k, v in store.reverse_tags(mid, revision).items() if v} if target.keys() & set(TAG_FIELDS) else {}
         if not prior or prior.get("value") is None:
             current = next(h["entry"] for h in history if h["revision"] in detail["tips"])
-            entry = dict(kind="delete", memory=mid, scope=current["scope"], parents=detail["tips"])
+            entry = dict(kind="delete", memory=mid, scopes=list(scopes_of(current)), parents=detail["tips"])
         else:
-            entry = dict(prior, kind="replace", parents=detail["tips"])
-        current_scopes = {h["entry"].get("scope") for h in history if h["revision"] in detail["tips"]}
-        if entry["kind"] == "replace" and current_scopes != {entry["scope"]}:
-            resolved = store.outstanding(mid, entry["value"], entry["scope"])
+            entry = dict(prior, kind="replace", parents=detail["tips"], **reversed_tags)
+        current_scopes = {scopes_of(h["entry"]) for h in history if h["revision"] in detail["tips"]}
+        if entry["kind"] == "replace" and current_scopes != {scopes_of(entry)}:
+            resolved = store.outstanding(mid, entry["value"], scopes_of(entry))
             # Cite the earlier version itself. Its candidate can come from
             # different text if the memory had already been edited before the move.
             parents = set(resolved["parents"]) | set(target.get("parents", ()))
@@ -673,10 +1081,10 @@ def _undo_plan(store, revision):
             if original:
                 parents.update(store.rejection_refs(entry["value"], entry["scope"], original))
                 resolved["candidate"] = original
-            entry = dict(entry, **resolved)
+            entry = dict({k: v for k, v in entry.items() if k not in ("scope", "scopes")}, **resolved)
             entry["parents"] = sorted(parents)
         elif entry["kind"] == "replace" and len(detail["tips"]) > 1:
-            entry = dict(entry, **store.outstanding(mid, entry["value"], entry["scope"], entry.get("candidate")))
+            entry = dict(entry, **store.outstanding(mid, entry["value"], scopes_of(entry), entry.get("candidates", entry.get("candidate"))))
     else:
         raise ValueError("This change cannot be undone")
     undo_record = _make(store, entry, basis={"reason": reason})
@@ -686,8 +1094,8 @@ def _undo_plan(store, revision):
         except ReviewRequired as exc:
             if set(exc.problems.values()) != {"rejected"}:
                 raise
-            resolved = store.outstanding(entry["memory"], entry["value"], entry["scope"], entry.get("candidate"))
-            undo_record["entries"] = [dict(entry, **resolved)]
+            resolved = store.outstanding(entry["memory"], entry["value"], scopes_of(entry), entry.get("candidates", entry.get("candidate")))
+            undo_record = _make(store, dict(entry, **resolved), basis={"reason": reason})
     affected = store.affected(undo_record)
     affected_topics = {m: pair for m, pair in store.affected(undo_record, topics=True).items()
                        if pair[0] != pair[1] and any(pair)}
@@ -704,42 +1112,121 @@ def _undo_plan(store, revision):
                 needs_confirmation=changed or len(affected) > 1 or kind == "reject"), undo_record
 
 
-def preview_undo(workspace, revision):
-    with _open(workspace, save=True) as store:
-        return _undo_plan(store, revision)[0]
+def _edit_undo(store, revision, service):
+    if not isinstance(revision, str) or not REVISION.fullmatch(revision):
+        raise ValueError("Invalid revision")
+    edits = store.edit_revisions(revision)
+    if not edits:
+        return None
+    edit_ids = {rev for rev, _, _ in edits}
+    details = store.details_many({entry["memory"] for _, entry, _ in edits})
+    if any(h["active"] and not h["dismissed"] and h["record"]["basis"].get("reason", "")[5:] in edit_ids
+           and h["record"]["basis"].get("reason", "").startswith("undo ")
+           for detail in details.values() for h in detail["history"]):
+        return dict(status="already_undone"), [], {}, lambda: None
+    # Memories deleted since then stay deleted; the others go back.
+    gone = {mid for mid, detail in details.items() if all(h["entry"]["kind"] == "delete" for h in detail["history"]
+                                                          if h["revision"] in detail["tips"])}
+    edits = [e for e in edits if e[1]["memory"] not in gone]
+    rows = [dict(memory=mid, expected=detail["tips"]) for mid, detail in details.items() if mid not in gone]
+    details, expected = _edit_details(store, rows)
+    snapshot = None
+    if edits[0][2] == "edit scopes":
+        if service is None:
+            raise ValueError("Current device grants are needed to undo a scope edit")
+        if any(scopes_of(_edit_entry(details[e["memory"]])) != scopes_of(e) for _, e, _ in edits):
+            raise ValueError("Scopes have changed since this edit")
+        destinations = {}
+        for _, entry, _ in edits:
+            history = details[entry["memory"]]["history"]
+            parents = _latest_of(entry["parents"], history)
+            prior = {scopes_of(h["entry"]) for h in history if h["revision"] in parents
+                     and h["entry"].get("value") is not None}
+            if len(prior) != 1:
+                raise ValueError("Earlier scopes disagree")
+            destinations[entry["memory"]] = list(prior.pop())
+        preview, snapshot = _scope_preview(service, store, details, destinations)
+        with store.prepare_many():
+            entries = _add_tag_changes(_scope_entries(store, details, destinations), details,
+                                       {e["memory"]: store.reverse_tags(e["memory"], rev) for rev, e, _ in edits})
+    else:
+        with store.prepare_many():
+            fields = {e["memory"]: store.reverse_tags(e["memory"], rev) for rev, e, _ in edits}
+        entries = [dict(_edit_entry(details[mid]), **one) for mid, one in fields.items() if any(one.values())]
+        preview = dict(status="ok")
+    if not entries:
+        return dict(status="already_undone"), [], {}, lambda: None
+    token = hashlib.sha256(json.dumps([revision, expected, entries, preview.get("confirmation")],
+                                     sort_keys=True).encode()).hexdigest()
+    return dict(preview, confirmation=token, needs_confirmation=True), entries, expected, (
+        _grant_guard(service, snapshot) if snapshot is not None else lambda: None)
 
 
-def undo(workspace, revision, *, confirmation=None, step=lambda phase: None):
+def _undo_access(store, service, preview, record):
+    if record is None or service is None or record["version"] != LATEST_VERSION:
+        return preview, None
+    shares = {mid: pair for mid, pair in store.affected(record, scopes=True).items() if pair[0] != pair[1]}
+    if not shares:
+        return preview, None
+    details = store.details_many(shares)
+    access, snapshot = _scope_preview(service, store, details, {mid: pair[1] for mid, pair in shares.items()},
+                                      before={mid: pair[0] for mid, pair in shares.items()})
+    token = hashlib.sha256((preview["confirmation"] + access["confirmation"]).encode()).hexdigest()
+    return dict(preview | access, confirmation=token, needs_confirmation=True), _grant_guard(service, snapshot)
+
+
+def preview_undo(workspace, revision, *, service=None):
     with _open(workspace, save=True) as store:
+        edit = _edit_undo(store, revision, service)
+        if edit:
+            return edit[0]
         preview, record = _undo_plan(store, revision)
+        return _undo_access(store, service, preview, record)[0]
+
+
+def undo(workspace, revision, *, confirmation=None, service=None, step=lambda phase: None):
+    with _open(workspace, save=True) as store:
+        edit = _edit_undo(store, revision, service)
+        if edit:
+            preview, entries, expected, guard = edit
+            if preview["status"] != "ok":
+                return preview
+            if confirmation != preview["confirmation"]:
+                return dict(preview, status="confirmation_required")
+            return _save_edits(store, entries, "undo " + revision, expected, guard)
+        preview, record = _undo_plan(store, revision)
+        preview, guard = _undo_access(store, service, preview, record)
         if record is None:
             return preview
         if (preview["needs_confirmation"] or confirmation is not None) and confirmation != preview["confirmation"]:
             return dict(preview, status="confirmation_required")
-        ref = _save(store, record, step)
+        ref = _save(store, record, step, guard=guard)
         return dict(preview, status="ok", revision=ref + ":0",
                     undoable=record["entries"][0]["kind"] in ("replace", "delete", "resolve"))
 
 
-def _matching_memories(items, query, scope, show_deleted):
-    return [m for m in items if (show_deleted or not m["deleted"]) and _matches(m, query, scope)]
+def _matching_memories(items, query, scope, show_deleted, tag):
+    key = tag_key(tag)
+    return [m for m in items if (show_deleted or not m["deleted"]) and _matches(m, query, scope)
+            and (not key or any(tag_key(label) == key for label in m.get("tags", ())))]
 
 
 def _matches(item, query, scope):
-    return (not scope or item["scope"] == scope) and (
-        not query or query in (item["text"] or "").casefold() or query in item.get("topic", "").casefold())
+    return (not scope or scope in scopes_of(item)) and (
+        not query or query in (item["text"] or "").casefold() or query in item.get("topic", "").casefold()
+        or any(tag_key(query) in tag_key(label) for label in item.get("tags", ())))
 
 
-def select_memories(workspace, query="", scope="", show_deleted=False):
+def select_memories(workspace, query="", scope="", show_deleted=False, *, tag=""):
     with _open(workspace) as store:
         items, _, _ = store.owner_snapshot()
-    rows = _matching_memories(items, query.casefold().strip(), scope, show_deleted)
+    rows = _matching_memories(items, query.casefold().strip(), scope, show_deleted, tag)
     if len(rows) > BULK_LIMIT:
         return dict(status="error", message="Search for 5,000 memories or fewer to select all.")
     return dict(status="ok", rows=[dict(memory=m["memory"], expected=m["tips"]) for m in rows])
 
 
-def owner_memories(workspace, query="", scope="", show_deleted=False, after=None, sort="newest"):
+def owner_memories(workspace, query="", scope="", show_deleted=False, after=None, sort="newest", *, tag=""):
     """A page of owner summaries, with counts and filter choices."""
     if sort not in ("newest", "oldest", "az", "scope"):
         raise ValueError("Invalid sort")
@@ -762,18 +1249,37 @@ def owner_memories(workspace, query="", scope="", show_deleted=False, after=None
             key = row["scope"] or ""
         return group, key, memory or row["revision"]
 
-    rows = _matching_memories(items, query, scope, show_deleted)
+    rows = _matching_memories(items, query, scope, show_deleted, tag)
     total_memories = len(rows)
-    rows += [r for r in rejections if _matches(r, query, scope)]
+    if not tag_key(tag):
+        rows += [r for r in rejections if _matches(r, query, scope)]
+    tags = {}
+    for m in items:
+        if show_deleted or not m["deleted"]:
+            for label in m.get("tags", ()):
+                key = tag_key(label)
+                prior = tags.get(key, dict(tag=label, count=0))
+                tags[key] = dict(tag=min(label, prior["tag"]), count=prior["count"] + 1)
     # The next page starts below the last row shown, so a change made meanwhile cannot hide another row.
     if after is not None:
         anchor = tuple(after)
         rows = [row for row in rows if (place(row) < anchor if newest else place(row) > anchor)]
     rows = sorted(rows, key=place, reverse=newest)
     page = rows[:OWNER_PAGE]
+    reader = None
+    for row in page:
+        source = row.get("source")
+        if source:
+            if reader is None:
+                reader = memory_sources.Reader(workspace)
+            revision, _ = reader.inspect(source)
+            if revision is None:
+                row["source_status"] = "missing"
+            elif revision != source.get("revision"):
+                row.update(source_status="changed", source_revision=revision)
     return dict(memories=[m for m in page if "memory" in m],
                 rejections=[r for r in page if "revision" in r],
-                scopes=scopes, active_count=active_count, total_memories=total_memories if after is None else None,
+                scopes=scopes, used_scopes=sorted({s for m in items if not m["deleted"] for s in scopes_of(m)}), tags=[tags[key] for key in sorted(tags)], active_count=active_count, total_memories=total_memories if after is None else None,
                 needs_review=sum(m["value"] is None and not m["deleted"] and set(m["reasons"]) != {"rejected"}
                                  for m in items),
                 next_page=list(place(page[-1])) if len(rows) > OWNER_PAGE else None,
@@ -794,18 +1300,20 @@ def _failed(code):
     return {"memories": [], "complete": False, "reasons": [_reason(code)], "notices": []}
 
 
-def _result(store, scopes):
-    answer = store.recall(scopes, topics=True)
+def _result(store, scopes, sources=None):
+    answer = store.recall(scopes, topics=True, sources=sources, scope_sets=True)
     memories = []
-    for memory, (scope, value, topic, (saved, imported)) in sorted(answer.values.items()):
-        domain, _, project = scope.partition("/")
+    for memory, (visible, value, topic, (saved, imported)) in sorted(answer.values.items()):
+        domain, _, project = min(visible).partition("/")
         # The shared search formatter uses the predicate as the topic.
         memories.append(dict(memory_id=memory, claim_id=memory, slot_key=memory,
                              domain=domain, project=project or None, value=value,
                              predicate=topic, kind="", section="", target_file="",
                              sources=[], user_corrected=False, saved=saved, imported=imported))
+        if len(visible) > 1:
+            memories[-1]["scopes"] = sorted(visible)
     return dict(memories=memories, complete=answer.complete,
-                reasons=[_reason(r.code, r.memory) for r in answer.reasons],
+                reasons=[_reason(r.code, r.memory) for r in dict.fromkeys(answer.reasons)],
                 notices=[_reason(r.code, r.memory) for r in answer.notices])
 
 
@@ -820,11 +1328,11 @@ def saved_day(memory):
     return f" | saved {'before ' if memory.get('imported') else ''}{at[:10]}" if at else ""
 
 
-def recall(workspace, scopes):
+def recall(workspace, scopes, *, check_current=True, sources=None):
     """Recall only exact scopes, with completeness and safe reasons."""
     try:
-        with _open(workspace) as store:
-            return _result(store, set(scopes))
+        with _open(workspace, check_current=check_current) as store:
+            return _result(store, set(scopes), sources)
     except Unavailable as exc:
         return _failed(str(exc))
     except (OSError, ValueError, sqlite3.Error):
@@ -837,10 +1345,10 @@ def put_back(workspace):
         return len(store.repair())
 
 
-def known_scopes(workspace):
+def known_scopes(workspace, *, check_current=True):
     """Known record scopes (including withheld records)."""
     try:
-        with _open(workspace) as store:
+        with _open(workspace, check_current=check_current) as store:
             return set(store.scopes(readonly=True))
     except (OSError, ValueError, sqlite3.Error):
         return set()
@@ -929,13 +1437,57 @@ def _scope(match):
 
 
 def search(service, assistant, query, domain=None, project=None):
-    """Rank permitted records and notes, then recheck recall and access."""
+    """Rank permitted records and notes, then recheck recall and access.
+
+    Where a file's details can hide a change, the notes behind the found memories are read again, as
+    legacy_markdown.search does for the notes it found. Reading every linked note takes seconds there.
+    """
+    for _ in range(3):
+        result, outdated = _search(service, assistant, query, domain, project)
+        if not outdated:
+            return result  # otherwise the reading above corrected what is remembered, so rank again
+    result["matches"] = [m for m in result["matches"] if m.get("memory_id") not in outdated]
+    return result
+
+
+def _outdated(root, matches, sources):
+    if memory_sources.note_cache.DETAILS_TELL or not sources:
+        return set()
+    reader, outdated = memory_sources.Reader(root), set()
+    for memory in {m["memory_id"] for m in matches if "memory_id" in m}:
+        for source, _, _ in sources.get(memory, ()):
+            revision, _ = reader.inspect(source)
+            if revision is not None and revision != source.get("revision"):
+                outdated.add(memory)
+    return outdated
+
+
+def _search(service, assistant, query, domain, project):
     from aikb_app import semantic
 
     root = service.workspace_dir
     grant = read_grants(service).get(assistant, {})
     scopes = permitted_scopes(grant, search_scopes(service), domain, project)
-    first = recall(root, scopes)
+    reader = None
+
+    def check(scopes):
+        nonlocal reader
+        sources = {}
+        result = recall(root, scopes, sources=sources)
+        if sources:
+            if reader is None:
+                reader = memory_sources.Reader(root, exact=False)  # see _outdated
+            reader.folders = {}  # every check looks at the folders again
+            checked = {memory: [(source, *reader.inspect(source)) for source in entries]
+                       for memory, entries in sources.items()}
+            reader.folders = None
+            result["memories"] = [m for m in result["memories"] if not any(
+                revision is not None and revision != source.get("revision")
+                for source, revision, _ in checked.get(m["memory_id"], ()))]
+            return result, checked
+        return result, {}
+
+    first, _ = check(scopes)
     matches = []
     # Unknown and forbidden filters give the same empty answer.
     if scopes and not any(r["code"] in ("records_folder_unavailable", "workspace_mismatch") for r in first["reasons"]):
@@ -943,30 +1495,56 @@ def search(service, assistant, query, domain=None, project=None):
             root, service._read_meta(), query, first["memories"],
             domains={s.partition("/")[0] for s in scopes}, domain=None, project=project,
             projects=None, scopes=scopes, meaning=semantic.Meaning(service, None),
+            # Only where they are sure to be current.
+            snapshots=reader.snapshots if reader and memory_sources.note_cache.DETAILS_TELL else None,
         )
     # Clean even on empty or keyword-only searches.
     semantic.forget_unreadable(service)
     known = search_scopes(service)
     current = permitted_scopes(read_grants(service).get(assistant, {}), known, domain, project)
-    last = recall(root, current)
+    last, sources = check(current)
     grant = read_grants(service).get(assistant, {})
     final = permitted_scopes(grant, known, domain, project)
     if final != current:
-        last = recall(root, final)
+        last, sources = check(final)
         # If access changes again, return nothing rather than chase a moving grant.
         grant = read_grants(service).get(assistant, {})
         if permitted_scopes(grant, known, domain, project) != final:
             final = set()
-            last = recall(root, final)
-    live = {(m["memory_id"], _scope(m), m["value"], m["predicate"]) for m in last["memories"]}
+            last, sources = check(final)
+    def ranked_fields(match):
+        return (match["value"], match["predicate"], match.get("saved"), match.get("imported"),
+                tuple(match.get("scopes", [_scope(match)])))
+
+    live = {m["memory_id"]: ranked_fields(m) for m in last["memories"]}
+    # Results were ranked together. If a ranked record was withdrawn or a
+    # scope was revoked, even the surviving order may depend on that input.
+    if scopes - final or any(m["memory_id"] not in live or
+                             set(m.get("scopes", [_scope(m)])) - set(live[m["memory_id"]][-1])
+                             for m in first["memories"]):
+        matches = []
     matches = [m for m in matches if _scope(m) in final and
-               ("memory_id" not in m or (m["memory_id"], _scope(m), m["value"], m["predicate"]) in live)]
+               ("memory_id" not in m or ranked_fields(m) == live.get(m["memory_id"]))]
+    if sources:
+        readable = permitted_scopes(grant, known)
+        for match in matches:
+            for source, _, visible in sources.get(match.get("memory_id"), ()):
+                location = reader.location(source.get("note")) if visible else None
+                if location:
+                    _, scope, project = location
+                    if scope + ("/" + project if project else "") in readable:
+                        match["from"] = source["note"]
+                        break
+        # Keep the searchable note hit when it and a memory repeat the same text.
+        passages = {(m["target_file"], m["value"].strip()) for m in matches if m["kind"] == "legacy-markdown"}
+        matches = [m for m in matches if (m.get("from"), m["value"].strip()) not in passages]
     if not final and not _request_permitted(grant, domain, project):
         # No scope-specific reasons or workspace diagnostics for an unauthorized request.
         last = dict(complete=True, reasons=[], notices=[])
     if any(r["code"] in ("records_folder_unavailable", "workspace_mismatch") for r in last["reasons"]):
         matches = []
     mode = grant["mode"] if _valid_grant(grant) else "none"
-    return dict(status="ok", assistant=assistant, mode=mode,
-                allowed_domains=sorted({s.partition("/")[0] for s in final}), query=query,
-                matches=matches, complete=last["complete"], reasons=last["reasons"], notices=last["notices"])
+    result = dict(status="ok", assistant=assistant, mode=mode,
+                  allowed_domains=sorted({s.partition("/")[0] for s in final}), query=query,
+                  matches=matches, complete=last["complete"], reasons=last["reasons"], notices=last["notices"])
+    return result, _outdated(root, matches, sources)

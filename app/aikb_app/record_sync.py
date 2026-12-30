@@ -19,7 +19,7 @@ import subprocess
 import unicodedata
 import uuid
 
-from aikb_app import archive, device_grants, filelock, meld, memory_store, messages, note_dates
+from aikb_app import archive, device_grants, filelock, meld, memory_store, messages, note_dates, note_memories, platform_dirs, scope_names
 from aikb_app.storage import ledger, records
 
 MARKER = ".aikb/workspace.json"
@@ -174,7 +174,7 @@ def _format(raw):
 def _ours(repo, store):
     """AIKB's files that Git does not have yet, and whether each is staged. Missing or damaged records are never committed as such: Git still has them."""
     rows = repo.out("status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--",
-                    ledger.DIR, MARKER, ATTRIBUTES).split(b"\0")
+                    ledger.DIR, MARKER, ATTRIBUTES, note_memories.CHOICES, scope_names.FOLDER).split(b"\0")
     workspace, found = store.index.workspace, {}
     hidden = repo.paths("ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ledger.DIR, MARKER)
     if any(p in (MARKER, STORE_MARKER) or records.NAME.fullmatch(p.rpartition("/")[2]) for p in hidden):
@@ -183,6 +183,12 @@ def _ours(repo, store):
         state, path = row[:2].decode(), os.fsdecode(row[3:])
         file = repo.root / path
         if "D" in state or ledger.is_link(file) or not file.is_file():
+            continue
+        if path.startswith((note_memories.CHOICES + "/", scope_names.FOLDER + "/")):
+            valid = scope_names.valid if path.startswith(scope_names.FOLDER + "/") else note_memories.valid_choice
+            if (state in ("??", "A ") and file.stat().st_size <= 4096
+                    and not ledger.is_link(file.parent) and valid(path, file.read_bytes())):
+                found[path] = state == "A "
             continue
         raw = file.read_bytes()
         if path in (ATTRIBUTES, MARKER, STORE_MARKER) and state[0] not in " ?":
@@ -228,7 +234,7 @@ def _commit_mailboxes(repo, result):
     """Commit the messages that agents and the person left, as 1.x does. One that seems to hold a password or key stays here."""
     folder = repo.root / messages.INBOX
     entries, held, reports_held, head = {}, 0, 0, repo.head()
-    with messages._locked(repo.root):
+    with messages._locked(repo.root, save=False):
         messages.finish_interrupted(repo.root)
         paths = [p for f in folder.glob("*.ndjson") if messages.is_mailbox(p := messages.INBOX + f.name)
                  and not messages._has_link(repo.root, f)]
@@ -565,7 +571,7 @@ def _apply(repo, note, ref, base, target, step, *, look=False):
         step("noted")
         swap.run(step)
         if boxes:
-            with messages._locked(repo.root):
+            with messages._locked(repo.root, save=False):
                 messages.finish_interrupted(repo.root)
                 for path in sorted(boxes):
                     step("before_mailbox")
@@ -634,7 +640,7 @@ def _recover(repo, note, ref, step, *, abandon=False):
         # Progress is append-only. Keep received reports and deletion markers even if Git moved on.
         mailboxes = sorted(p for p in changes if messages.is_mailbox(p))
         if mailboxes:  # otherwise received messages could come back after someone archives them
-            with messages._locked(repo.root):
+            with messages._locked(repo.root, save=False):
                 messages.finish_interrupted(repo.root)
                 for path in mailboxes:
                     old, new, at_head = (messages.box_lines(repo.file(c, path)) if c else [] for c in (base, target, head))
@@ -822,9 +828,10 @@ def _check_remote(repo, store, theirs):
         raise Stop("different_workspace")
 
 
-def _recall(root):
+def _recall(root, *, check_current=True):
     """Taking in what was fetched at once keeps a withdrawal in force even if the merge never happens."""
-    answer = memory_store.recall(root, memory_store.known_scopes(root))
+    scopes = memory_store.known_scopes(root, check_current=check_current)
+    answer = memory_store.recall(root, scopes, check_current=check_current)
     return answer["complete"], sorted({r["code"] for r in answer["reasons"]})
 
 
@@ -832,6 +839,7 @@ def sync(root, remote="origin", *, push=True, safety=None, step=lambda phase: No
     """Commit AIKB's files, take in the remote's changes, and upload. `safety()` must allow an upload: {"allowed": bool}."""
     root = Path(root).resolve()
     result = dict(pushed=False, saved=0, received=0)
+    checked = False
     try:
         if memory_store.upgrading(root):
             raise memory_store.Unavailable("upgrading")
@@ -842,9 +850,13 @@ def sync(root, remote="origin", *, push=True, safety=None, step=lambda phase: No
             except filelock.LockHeld:
                 raise Stop("sync_running") from None
             try:
+                platform_dirs.require_save(root)
+                checked = True
                 status = _sync(root, store, remote, push, safety or (lambda: {"allowed": False}), step, result, {} if keep_both else None)
             finally:
                 filelock.unlock(lock.fileno())
+    except platform_dirs.WorkspaceChanged as exc:
+        return dict(result, status="error", message=str(exc))
     except Stop as stop:
         status = stop.status
         result.update(stop.more)
@@ -853,8 +865,8 @@ def sync(root, remote="origin", *, push=True, safety=None, step=lambda phase: No
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
         status = "git_unavailable"
     with suppress(OSError, ValueError):
-        result["unfinished"] = len(memory_store.unfinished(root))
-    complete, reasons = _recall(root)
+        result["unfinished"] = len(memory_store.unfinished(root, check_current=not checked))
+    complete, reasons = _recall(root, check_current=not checked)
     message = status == "upload_blocked" and result.get("message") or WORDS.get(status) or memory_store.WORDS.get(status) or WORDS["git_unavailable"]
     if held := result.get("messages_held"):
         message += f" {held} message{'s' if held > 1 else ''} may contain a password or key, so AIKB did not upload {'them' if held > 1 else 'it'}."
@@ -866,7 +878,7 @@ def sync(root, remote="origin", *, push=True, safety=None, step=lambda phase: No
 
 
 def _sync(root, store, remote, push, safety, step, result, kept=None):
-    _recall(root)  # a device that has not read its records yet does so now
+    _recall(root, check_current=False)  # a device that has not read its records yet does so now
     if not hasattr(store, "index"):
         raise memory_store.Unavailable("records_folder_unavailable")
     repo, note = _Repo(root), store.local / "sync-merge.json"
@@ -891,10 +903,10 @@ def _sync(root, store, remote, push, safety, step, result, kept=None):
             _commit_mailboxes(repo, result)
             _commit_dates(repo)
         step("committed")
-        _recall(root)
+        _recall(root, check_current=False)
         theirs = _fetch(repo, remote, branch)
         step("fetched")
-        _recall(root)
+        _recall(root, check_current=False)
         step("recalled")
         if theirs:
             _check_remote(repo, store, theirs)
@@ -905,7 +917,7 @@ def _sync(root, store, remote, push, safety, step, result, kept=None):
                     _merge(repo, note, ref, theirs, step, kept=kept)
                 if kept:
                     result["kept"] = dict(kept)
-                _recall(root)
+                _recall(root, check_current=False)
                 result["received"] += sum(not old and _is_record(p) for p, (old, _) in repo.changes(ours, repo.head(ref)).items())
         same_branch()
         sent = repo.head(ref)

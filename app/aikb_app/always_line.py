@@ -3,11 +3,13 @@
 Antigravity is such an app. Measured on 28 December 2026 with Gemini 4 Neon and 14 questions whose answer was in AIKB: without the line it looked 6
 times, with it 14 times, and never for 8 general questions. AIKB adds and removes exactly this line, only when the person asks. A line they changed is theirs.
 """
+from contextlib import suppress
 from dataclasses import replace
 import os
 from pathlib import Path
 import re
 
+from aikb_app import restart_hint
 from aikb_app.harnesses import Refused, _known, _look
 
 LINE = ("AIKB (MCP server aikb) holds what this person's AIs share. If an answer may depend on them (health, family, home, money, work, tastes, past decisions), "
@@ -86,10 +88,15 @@ def add(harness_id, computer, workspace=None):
     if len(new) > LARGEST:
         raise Refused("That file is too large for AIKB to change.")
     computer.save(_place(h), raw, new)
+    restart_hint.changed(computer, h.id)
+    with suppress(OSError, ValueError, Refused):
+        for other in _sharing(h.id, computer):
+            if _look(other, computer, computer.command(other.id))[0] == "connected":
+                restart_hint.changed(computer, other.id)
     return dict(status="ok", message=f"Added the line. New chats in {h.name} use it.")
 
 
-def remove(harness_id, computer, workspace=None):
+def remove(harness_id, computer, workspace=None, *, hint=True):
     h = _known(harness_id)
     raw, text = _text(h, computer) if h.line else (b"", "")
     if _state(text) != "added":
@@ -101,14 +108,23 @@ def remove(harness_id, computer, workspace=None):
     if before and before[-1] in blank and (not after or after[0] in blank):  # the empty line that came with it
         before.pop()
     computer.save(_place(h), raw, "".join([*before, *after]).encode("utf-8"))
-    also = shared(harness_id, computer)
+    if hint:
+        restart_hint.changed(computer, h.id)
+    others = _sharing(harness_id, computer)
+    for other in others:
+        if _look(other, computer, computer.command(other.id))[0] == "connected":
+            restart_hint.changed(computer, other.id)
+    also = [other.name for other in others]
     return dict(status="ok", message=f"Took the line out of {h.name}." + (f" {' and '.join(also)} no longer has it either." if also else ""), gone=True)
 
 
 def shared(harness_id, computer):
-    """The names of the other apps that read the same file and are connected, or may be."""
+    return [other.name for other in _sharing(harness_id, computer)]
+
+
+def _sharing(harness_id, computer):
     h = _known(harness_id)
-    return [o.name for o in computer.known() if o.line and o.line == h.line and o.id != h.id
+    return [o for o in computer.known() if o.line and o.line == h.line and o.id != h.id
             and _look(o, computer, computer.command(o.id))[0] in ("connected", "unreadable")]
 
 
@@ -118,7 +134,7 @@ def after_disconnect(harness_id, computer, workspace=None):
     try:
         if not h.line or shared(harness_id, computer):
             return ""
-        if remove(harness_id, computer, workspace)["gone"]:
+        if remove(harness_id, computer, workspace, hint=False)["gone"]:
             return " Its line about AIKB is gone too."
         if _state(_text(h, computer)[1]) == "missing":
             return ""

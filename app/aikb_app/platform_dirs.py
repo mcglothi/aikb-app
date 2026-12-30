@@ -1,6 +1,8 @@
 """Where AIKB keeps its own state on each OS, and the saved workspace choice."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import inspect
 import json
 import os
@@ -45,23 +47,88 @@ def load_config() -> dict:
 def save_config(cfg: dict) -> None:
     p = config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    from aikb_app.memory_store import _atomic_write
+    _atomic_write(p, json.dumps(cfg, indent=2).encode("utf-8"))
+
+
+@contextmanager
+def edit_config():
+    from aikb_app.memory_store import _app_lock
+    base_dir().mkdir(parents=True, exist_ok=True)
+    with _app_lock(base_dir(), wait=True):
+        cfg = load_config()
+        before = json.dumps(cfg)
+        yield cfg
+        if json.dumps(cfg) != before:
+            save_config(cfg)
 
 
 def configured_workspace() -> Path | None:
-    ws = load_config().get("workspace")
-    return Path(ws) if ws else None
-
-
-def remember_workspace(path: Path) -> None:
-    """Open this folder from the next start on."""
     cfg = load_config()
-    cfg["workspace"] = str(path.resolve())
-    if cfg.get("wsl_setup", {}).get("workspace") != cfg["workspace"]:
-        cfg.pop("wsl_setup", None)
-    save_config(cfg)
+    ws = cfg.get("workspace") if isinstance(cfg, dict) else None
+    return Path(ws) if isinstance(ws, str) and ws else None
+
+
+def remember_workspace(path: Path, *, moved_from: Path | None = None, dismissed_move: str | None = None) -> None:
+    """Open this folder from the next start on."""
+    with edit_config() as cfg:
+        cfg["workspace"] = str(path.resolve())
+        if dismissed_move is not None:
+            cfg["dismissed_folder_move"] = dismissed_move
+        else:
+            cfg.pop("dismissed_folder_move", None)
+        setup = cfg.get("wsl_setup", {})
+        if moved_from is not None and setup.get("workspace") == str(moved_from):
+            setup["workspace"] = cfg["workspace"]
+        elif setup.get("workspace") != cfg["workspace"]:
+            cfg.pop("wsl_setup", None)
+
+
+def missing_workspace(path: Path) -> str:
+    return f"AIKB can't find your folder. It was here: {path}. If you moved it, choose where it is now."
+
+
+class MissingWorkspace(FileNotFoundError):
+    pass
+
+
+class WorkspaceChanged(MissingWorkspace):
+    pass
+
+
+# Set by the desktop bridge or the MCP entry point for the duration of a call.
+workspace_client = ContextVar("workspace_client", default=None)
+
+
+def same_folder(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        try:
+            return first.resolve() == second.resolve()
+        except (OSError, RuntimeError):
+            return first == second
+
+
+def require_current(path: Path) -> None:
+    if (client := workspace_client.get()) and (chosen := configured_workspace()) is not None:
+        try:
+            other_folder = chosen.is_dir() and not same_folder(chosen, Path(path))
+        except OSError:
+            other_folder = False
+        if other_folder:
+            restart = "Restart this assistant." if client == "assistant" else "Close this and open it again."
+            raise WorkspaceChanged(f"Your AIKB folder changed. {restart}")
+    require_workspace(path)
+
+
+def require_save(path: Path) -> None:
+    require_current(path)
+
+
+def require_workspace(path: Path) -> None:
+    if not Path(path).is_dir():
+        raise MissingWorkspace(missing_workspace(path))
 
 
 def default_workspace() -> Path:

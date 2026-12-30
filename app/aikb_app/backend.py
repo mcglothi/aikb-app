@@ -18,6 +18,7 @@ from typing import Any
 
 from aikb_app import VERSION, platform_dirs, sync_frontend, memory_store, legacy_markdown
 from aikb_app.backup_window import BackupOwner
+from aikb_app.folder_change import FolderOwner
 from aikb_app.harnesses import HARNESSES, HarnessOwner
 from aikb_app.own_words import OwnWordsOwner
 from aikb_app.record_owner import RecordOwner
@@ -31,12 +32,13 @@ from aikb_app.export_all import ExportOwner
 from aikb_app.updates import UpdateOwner
 from aikb_app.hand_edits import HandEditOwner
 from aikb_app.note_list import NoteListOwner
+from aikb_app.note_memories import NoteMemoriesOwner
 from aikb_app.old_guides import GuideOwner
 from aikb_app.messages import MessagesOwner
 from aikb_app.agent_messages import AgentMessagesOwner
 from aikb_app.history_window import HistoryOwner
 from aikb_app.meld import MeldOwner
-from aikb_app.app_settings import SettingsOwner
+from aikb_app.app_settings import SettingsOwner, WindowPreferencesOwner
 from aikb_app.m1.mcp_adapter import AikbM1McpAdapter
 from aikb_app.m1.service import AikbM1Service
 from aikb_app.m2 import migrator as _m2
@@ -64,7 +66,7 @@ def _safe_filename(stem: str, ext: str) -> str:
     return f"{clean}-{ts}-{uuid.uuid4().hex[:6]}{ext}"
 
 
-class Aikb2PreviewBackend(RecordOwner, BackupOwner, HarnessOwner, OwnWordsOwner, UpgradeOwner, GithubOwner, NotesOwner, FirstStepsOwner, BetterSearchOwner, SettingsOwner, ReportOwner, ExportOwner, UpdateOwner, HandEditOwner, NoteListOwner, GuideOwner, MessagesOwner, AgentMessagesOwner, MeldOwner, HistoryOwner):
+class Aikb2PreviewBackend(RecordOwner, BackupOwner, FolderOwner, HarnessOwner, OwnWordsOwner, UpgradeOwner, GithubOwner, NotesOwner, FirstStepsOwner, BetterSearchOwner, SettingsOwner, WindowPreferencesOwner, ReportOwner, ExportOwner, UpdateOwner, HandEditOwner, NoteListOwner, NoteMemoriesOwner, GuideOwner, MessagesOwner, AgentMessagesOwner, MeldOwner, HistoryOwner):
     """Single narrow backend exposed to AIKB 2.0 Preview Desktop UI and unified CLI."""
 
     def __init__(
@@ -75,6 +77,7 @@ class Aikb2PreviewBackend(RecordOwner, BackupOwner, HarnessOwner, OwnWordsOwner,
         *,
         variant: str = "B",
         scenario_label: str = "custom",
+        create: bool = True,
     ) -> None:
         self.workspace_dir = Path(workspace_dir).expanduser().resolve()
         self.staging_dir = Path(staging_dir).expanduser().resolve()
@@ -88,7 +91,7 @@ class Aikb2PreviewBackend(RecordOwner, BackupOwner, HarnessOwner, OwnWordsOwner,
         self.exports_dir.mkdir(parents=True, exist_ok=True)
 
         AikbM1Service, _ = _ensure_m1_imports()
-        self.m1 = AikbM1Service(self.workspace_dir, self.staging_dir)
+        self.m1 = AikbM1Service(self.workspace_dir, self.staging_dir, create=create)
         self.m2 = _m2
         self.m3 = _m3
         self.m4_support = _m4_support
@@ -132,7 +135,8 @@ class Aikb2PreviewBackend(RecordOwner, BackupOwner, HarnessOwner, OwnWordsOwner,
                           workspace_dir=str(self.workspace_dir), capture_paused=meta.get("capture_paused", False),
                           grants=memory_store.read_grants(self.m1), available_domains=legacy_markdown.available_domains(self.workspace_dir, meta),
                           active_memory_count=records.get("active_count", 0),
-                          history_healthy=records["status"] == "ok", records=records)
+                          history_healthy=records["status"] == "ok", records=records,
+                          window_preferences=self.window_preferences())
         else:
             status = self.m1.status_summary()
         prefs = self._load_prefs()

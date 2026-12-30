@@ -1,15 +1,14 @@
 """Read, send, and archive 1.x agent messages in _runtime/im/ without breaking 1.x clients."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
-import functools, hashlib, json, os, re, stat, threading, time, uuid
+import functools, hashlib, json, os, re, stat, time, uuid
 from pathlib import Path
 
 from aikb_app import app_settings, filelock, first_steps, legacy_markdown, memory_store, platform_dirs
 from aikb_app.storage import ledger
 
-_LOCK = threading.Lock()
 _GRACE = 0.15  # 1.x opens a mailbox, adds a line and closes it at once
 _SHOWN = {"summary": 500, "body": 20_000}  # an assistant can write anything; the window stays quick
 _SAFE_KEY = re.compile(r"^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$)[a-z0-9]+(?:-[a-z0-9]+)*$")  # Windows keeps those names for devices
@@ -19,20 +18,23 @@ _LINK_ERR = "Messages folder contains a link, so AIKB did not change it."
 _READ_CACHE: dict[Path, tuple[tuple[int, int, int], list[dict], int, str]] = {}
 
 @contextmanager
-def _locked(ws: Path):
+def _locked(ws: Path, *, wait=True, save=True):
     """One at a time, in all AIKB windows. 1.x knows no lock: _take_out is safe without its help."""
     home = platform_dirs.state_dir()
     home.mkdir(parents=True, exist_ok=True)
     name = hashlib.sha256(os.path.normcase(os.path.realpath(ws)).encode("utf-8", "surrogatepass")).hexdigest()[:16]
-    with _LOCK, (home / f"messages-{name}.lock").open("a+b") as lock:
+    with (home / f"messages-{name}.lock").open("a+b") as lock:
         end = time.monotonic() + 30
         while True:
             try:
                 filelock.lock_nb(lock.fileno()); break
             except filelock.LockHeld:
+                if not wait:
+                    raise
                 if time.monotonic() > end: raise OSError("another window is changing the messages")
                 time.sleep(0.02)
         try:
+            (platform_dirs.require_save if save else platform_dirs.require_workspace)(ws)
             yield
         finally:
             filelock.unlock(lock.fileno())
@@ -455,6 +457,8 @@ def _answers(read):
     def answer(*args, **kwargs):
         try:
             return read(*args, **kwargs)
+        except platform_dirs.WorkspaceChanged as exc:
+            return {"status": "error", "message": str(exc)}
         except OSError:
             return {"status": "error", "message": "AIKB could not read the messages. Close other AIKB windows and try again."}
     return answer
@@ -512,9 +516,12 @@ class MessagesOwner:
             raise
 
     @contextmanager
-    def _turn(self):
-        with _locked(self.workspace_dir):
-            self._finish_interrupted()
+    def _turn(self, *, save=True):
+        with _locked(self.workspace_dir, save=save):
+            with suppress(platform_dirs.WorkspaceChanged):
+                if not save:
+                    platform_dirs.require_current(self.workspace_dir)
+                self._finish_interrupted()
             yield
 
     def _finish_interrupted(self) -> None:
@@ -523,7 +530,7 @@ class MessagesOwner:
 
     @_answers
     def messages_overview(self) -> dict:
-        with self._turn():
+        with self._turn(save=False):
             return self._overview()
 
     def _overview(self) -> dict:
@@ -551,7 +558,7 @@ class MessagesOwner:
 
     @_answers
     def messages_list(self, box: str = "owner", limit: int = 100, offset: int = 0, sort: str = "newest") -> dict:
-        with self._turn():
+        with self._turn(save=False):
             return self._list(box, limit, offset, sort)
 
     def _list(self, box, limit, offset, sort) -> dict:
@@ -605,6 +612,8 @@ class MessagesOwner:
                 _ensure_im_dirs(self.workspace_dir); _append_line(dest, _encode_1x_json(payload))
         except UnicodeError:
             return {"status": "error", "message": "The message has a character that cannot be saved. Remove it and send again."}
+        except platform_dirs.WorkspaceChanged as exc:
+            return {"status": "error", "message": str(exc)}
         except OSError:
             return {"status": "error", "message": "Could not save the message. Check folder permissions."}
         return {"status": "ok", "id": msg_id, "box": target_key, "message": _format_item(payload, target_key, set(), False)}
@@ -619,6 +628,8 @@ class MessagesOwner:
         try:
             with self._turn():
                 _update_acked(self.workspace_dir, "owner", msg_id, add=True)
+        except platform_dirs.WorkspaceChanged as exc:
+            return {"status": "error", "message": str(exc)}
         except OSError:
             return {"status": "error", "message": "Could not mark this message as read."}
         return {"status": "ok"}

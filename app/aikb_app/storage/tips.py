@@ -74,10 +74,13 @@ class Tips:
         raise exc
 
     def _git(self, *args, text=None, quiet=False):
+        program = git_program()
+        if not program:
+            raise GitTrouble("Git is not installed")
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k.startswith("GIT_CONFIG")}
         env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="none", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
         try:
-            done = subprocess.run([git_program(), *args], cwd=self.root, env=env, input=text and text.encode(), check=True, timeout=30,
+            done = subprocess.run([program, *args], cwd=self.root, env=env, input=text and text.encode(), check=True, timeout=30,
                                   capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError) as exc:
             raise GitTrouble(f"git {args[0]}: {(getattr(exc, 'stderr', b'') or b'').decode(errors='replace') or exc}") from exc

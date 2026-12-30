@@ -109,3 +109,53 @@ class SettingsOwner:
         finally:
             temp.unlink(missing_ok=True)
         return {"status": "ok", "settings": read()}
+
+
+def _window_preferences(path):
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+class WindowPreferencesOwner:
+    """Window presentation, stored locally and keyed by workspace identity."""
+
+    def window_preferences(self):
+        saved = _window_preferences(self.state_dir / "window-preferences.json").get(self.m1.workspace_id)
+        return saved if isinstance(saved, dict) else {}
+
+    def set_window_preference(self, name, value):
+        if name == "notes-fold":
+            valid = (isinstance(value, list) and len(value) == 2 and isinstance(value[0], bool)
+                     and isinstance(value[1], list) and all(isinstance(folder, str) for folder in value[1]))
+        elif name == "shortcuts":
+            valid = (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str) and len(value[0]) <= 20
+                     and isinstance(value[1], dict) and len(value[1]) <= 40
+                     and all(len(action) <= 20 and (combo is None or isinstance(combo, str) and len(combo) <= 40)
+                             for action, combo in value[1].items()))
+        else:
+            sections = {"inbox", "msg", "meld", "past", "mem", "note", "bot", "sync", "set", "help"}
+            valid = (isinstance(name, str) and name.startswith("hide-hint:")
+                     and name.removeprefix("hide-hint:") in sections and isinstance(value, bool))
+        if not valid:
+            return {"status": "error", "message": "AIKB does not know that window preference."}
+
+        path = self.state_dir / "window-preferences.json"
+        temp = path.with_name(uuid.uuid4().hex + ".tmp")
+        try:
+            with _one_at_a_time(path.with_suffix(".lock")):
+                saved = _window_preferences(path)
+                workspace = self.m1.workspace_id
+                current = saved.get(workspace)
+                saved[workspace] = {**(current if isinstance(current, dict) else {}), name: value}
+                fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(saved, handle)
+                os.replace(temp, path)
+        except OSError:
+            return {"status": "error", "message": "AIKB could not remember this window preference."}
+        finally:
+            temp.unlink(missing_ok=True)
+        return {"status": "ok"}

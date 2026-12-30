@@ -9,9 +9,8 @@ import time
 import uuid
 from contextlib import suppress
 from datetime import datetime, timezone
-from pathlib import Path
 
-from aikb_app import platform_dirs
+from aikb_app import memory_store, platform_dirs
 
 QUIET = 60  # seconds in which the same news is not written again
 
@@ -21,7 +20,7 @@ def _short(text):
 
 
 def _folder(workspace):
-    return platform_dirs.state_dir() / "first-steps" / _short(str(Path(workspace).resolve()))
+    return platform_dirs.state_dir() / "first-steps" / _short(str(memory_store.local_origin(workspace)))
 
 
 def _write(path, value):

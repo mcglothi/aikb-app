@@ -274,6 +274,7 @@ class Files(Base):
         self.assertEqual(self.change("aikb:_agents/shared/core-min.md")["status"], "ok")
         self.assertEqual((self.aikb / "_agents/shared/core-min.md").read_text(), CORE_AFTER)
         self.assertEqual((self.aikb / "AGENTS.md").read_text(), CORE)
+        self.assertEqual(self.owner.restart_hints()["waiting"], [])
 
     def test_a_file_that_changed_meanwhile_is_left_alone(self):
         token = self.look()["claude-code-instructions"]["token"]
@@ -286,6 +287,14 @@ class Files(Base):
         self.assertEqual(self.back()["status"], "ok")
         self.assertIn("Mine.\n", self.claude.read_text("utf-8"))
         self.assertIn("runtime capture", self.claude.read_text("utf-8"))
+
+    def test_restart_hint_when_own_guide_changes_or_is_put_back(self):
+        self.assertEqual(self.change()["status"], "ok")
+        pending = self.owner.restart_hints()["waiting"]
+        self.assertEqual([row["id"] for row in pending], ["claude-code"])
+        self.owner.restart_dismiss(pending)
+        self.assertEqual(self.back()["status"], "ok")
+        self.assertEqual([row["id"] for row in self.owner.restart_hints()["waiting"]], ["claude-code"])
 
     def test_put_back_after_edits(self):
         self.change()
@@ -470,6 +479,11 @@ class OldSearch(Base):
         self.assertEqual(self.owner.harness_remove_old("claude-desktop", "aikb-search")["status"], "ok")
         self.assertEqual(json.loads(file.read_text())["mcpServers"], other)
         self.assertIsNone(self.shown("claude-desktop"))
+        pending = self.owner.restart_hints()["waiting"]
+        self.assertEqual([row["id"] for row in pending], ["claude-desktop"])
+        self.owner.restart_dismiss(pending)
+        self.owner.harness_remove_old("claude-desktop", "aikb-search")
+        self.assertEqual(self.owner.restart_hints()["waiting"], [])
 
     def test_with_the_apps_own_command(self):
         self.write("claude-code", json.dumps({"mcpServers": self.server()}))
@@ -567,6 +581,8 @@ class Window(Browser):
         back = Aikb2PreviewBackend(self.aikb, self.home.parent / "staging", self.home.parent / "state")
         self.addCleanup(lambda: back.m1.note_warmup.close())
         back.computer = hs.Computer(self.home)
+        hints = back.restart_hints  # on a slow computer: the next click must count all the same
+        back.restart_hints = lambda: (time.sleep(.7), hints())[1]
         self.browse(Aikb2JsBridge(back), "window.html")
         self.until("Boolean(window.__aikbPreviewReady && document.querySelector('#menu button.mi'))")
         self.cdp.eval("[...document.querySelectorAll('#menu button.mi')].find(b => b.textContent.includes('Assistants')).click()")

@@ -5,7 +5,7 @@ from contextlib import suppress
 import datetime as dt, errno, hashlib, json, os, shutil, stat, time, unicodedata, uuid, zipfile
 from pathlib import Path
 
-from aikb_app import filelock, memory_store, note_dates
+from aikb_app import filelock, memory_store, note_dates, platform_dirs
 from aikb_app.storage import ledger
 from aikb_app.storage.records import ID, NAME, Item, file_name, read
 
@@ -216,6 +216,7 @@ def create(workspace: str | Path, destination_file: str | Path, *, step=lambda p
     tmp_archive = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
     try:
         with memory_store._app_lock(store.local, wait=True):
+            platform_dirs.require_save(ws)
             memory_store._finish(store)
             step("before_backup")
             git_before, git_busy, rec_before = _ws_state(ws, store)

@@ -335,6 +335,15 @@ inbox.propose(service, 'claude-code', 'work', sys.argv[3],
         self.assertEqual(self.decide(item, "reject", confirmed=result["reasons"])["status"], "ok")
         self.assertEqual(self.values(), set())
 
+    def test_a_chosen_scope_that_already_has_the_text_is_an_error_not_a_question(self):
+        memory_store.add(self.ws, "personal", "Tea every morning")
+        self.propose("Tea every morning")
+        item, = self.waiting()
+        result = self.bridge.record_inbox_decide(item["id"], "approve", None, item["seen"], None, None, ["personal", "work"], ["Drinks"])
+        self.assertEqual(result["status"], "error")
+        self.assertIn("already has this text", result["message"])
+        self.assertEqual(len(self.waiting()), 1)
+
     def test_remember_instructions_allow_review_and_auto_save(self):
         for enable in (False, True):
             if enable:

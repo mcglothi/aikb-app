@@ -643,7 +643,7 @@ class Files(Case):
         self.assertEqual(s.recall(ALL), same.recall(ALL))
 
     def test_a_better_named_copy_arrives_beside_a_known_file(self):
-        body = json.dumps({"version": records.VERSION + 1, "workspace": WS, "nonce": "a" * 26, "entries": []}, sort_keys=True).encode()
+        body = json.dumps({"version": records.LATEST_VERSION + 1, "workspace": WS, "nonce": "a" * 26, "entries": []}, sort_keys=True).encode()
         ref = b32(body, 26)
         raw = b"# AIKB record " + ref.encode() + b"\n\n```json\n" + body + b"\n```\n"
         held = self.s.folder / HELD
@@ -873,7 +873,8 @@ class Files(Case):
         self.expect(self.s, REST)
 
     def test_b5_newer_version(self):
-        for record, values in ((dict(DEL, version=5), REST), (dict(NEW, version=5, shape="new"), OLD)):
+        future = records.LATEST_VERSION + 1
+        for record, values in ((dict(DEL, version=future), REST), (dict(NEW, version=future, shape="new"), OLD)):
             line = json.dumps(record, sort_keys=True).encode()
             ref_ = ledger.read("x", b"# AIKB record " + line_id(line) + b"\n\n```json\n" + line + b"\n```\n", WS).ref
             s = self.device("b5-" + ref_[:5], ADD, KEEP)
@@ -886,7 +887,8 @@ class Files(Case):
     def test_r6_erase_from_a_later_version(self):
         """A later erase must tag every memory it affects. Version 4 then withholds, even without the originals."""
         edit = rec(change("replace", "m", "NEWER", ADD))
-        erase = {**rec(dismiss(edit)), "version": 5, "entries": [{"kind": "erase", "record": item(edit).ref}]}
+        erase = {**rec(dismiss(edit)), "version": records.LATEST_VERSION + 1,
+                 "entries": [{"kind": "erase", "record": item(edit).ref}]}
         line = json.dumps(erase, sort_keys=True).encode()
         raw = b"# AIKB record " + line_id(line) + b"\n\n```json\n" + line + b"\n```\n"
         (self.s.folder / file_name(line_id(line).decode(), item(edit).tags)).write_bytes(raw)

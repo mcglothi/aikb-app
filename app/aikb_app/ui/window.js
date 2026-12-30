@@ -19,6 +19,7 @@
     sync: [["path", { d: "M20 11a8 8 0 0 0-14-5L3 9M4 13a8 8 0 0 0 14 5l3-3M3 4v5h5M21 20v-5h-5" }]],
     set: [["path", { d: "M4 7h10M18 7h2M4 17h2M10 17h10" }], ["circle", { cx: "16", cy: "7", r: "2" }], ["circle", { cx: "8", cy: "17", r: "2" }]],
     help: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M9.5 9.5a2.5 2.5 0 0 1 4.8.8c0 1.6-2.3 2-2.3 3.4M12 17h.01" }]],
+    chevron: [["path", { d: "M9 5l7 7-7 7" }]],
     back: [["path", { d: "M15 5l-7 7 7 7" }]],
     wide: [["path", { d: "M8 8l-4 4 4 4M16 8l4 4-4 4M4 12h16" }]],
     plus: [["path", { d: "M12 5v14M5 12h14" }]],
@@ -69,7 +70,8 @@
   }
 
   // Application state
-  const SAVE_KEYS = /Mac/.test(navigator.platform) ? "⌘↵" : "Ctrl ↵";
+  const macKeys = /Mac/.test(navigator.platform);
+  const SAVE_KEYS = macKeys ? "⌘↵" : "Ctrl ↵";
   let STATE = null;
   let records = {
     status: "ok",
@@ -92,12 +94,14 @@
   let inboxReturn = null;
   const inboxLater = new Set();
   let memoryListKey = "";
-  const memoryKey = () => JSON.stringify([searchQuery, scopeFilter, showDeleted, sorts.mem.value]);
+  const memoryKey = () => JSON.stringify([searchQuery, scopeFilter, showDeleted, sorts.mem.value, tagFilter]);
   let listAt = 0;
   let openMemory = null; // memory object currently open in reader/editor
   let noteList = { notes: [], found: 0, next: null, total: 0, guides: 0, folders: [] };
   let noteGuides = null; // files that came with 1.x, when they are shown
   let noteQuery = "", noteFolder = null, noteAt = 0, noteAsk = 0;
+  let foldedNotes = new Set();
+  let foldAllNotes = false, foldWorkspace;
   let openNote = null; // the note that is read
   let editing = false;
   let settlingCustom = null; // {memory, scope, tips, start}: writing what settles a disagreement, from one version or from nothing
@@ -106,12 +110,69 @@
   let addScopeValue = "personal";
   let addProjectValue = "";
   let scopeFilter = "";
+  let tagFilter = "";
   let searchQuery = "";
   let showDeleted = false;
   let pinned = false;
   let wide = false;
   let shownFact = ""; // "" | "who" | "src" | "scope" | "hist"
   let singleKeyShortcuts = true;
+  // Every action the person can put on a key, and what each preset gives it. "mod" is Cmd on a Mac, Ctrl elsewhere.
+  const KEY_ACTIONS = [
+    ["next", "Next in the list"], ["prev", "Previous in the list"], ["open", "Open"], ["search", "Search"], ["add", "Add a memory"],
+    ["edit", "Edit"], ["labels", "Tags and scopes"], ["undo", "Undo the last change"],
+    ["approve", "Inbox: approve"], ["reject", "Inbox: reject"], ["later", "Inbox: later"],
+    ["back", "Back"], ["forward", "Forward"],
+  ];
+  const HISTORY_KEYS = macKeys ? { back: "mod+[", forward: "mod+]" } : { back: "alt+arrowleft", forward: "alt+arrowright" };
+  const KEY_PRESETS = {
+    aikb: ["AIKB", { next: "j", prev: "k", open: "enter", search: "/", add: "n", edit: "e", labels: "t", undo: "z", approve: "a", reject: "r", later: "l", ...HISTORY_KEYS }],
+    vim: ["Vim", { next: "j", prev: "k", open: "enter", search: "/", add: "o", edit: "i", labels: "t", undo: "u", approve: "a", reject: "x", later: "l", back: "ctrl+o", forward: "ctrl+i" }],
+    vscode: ["VS Code", { next: "arrowdown", prev: "arrowup", open: "enter", search: "mod+f", add: "mod+n", edit: "f2", labels: "mod+t", undo: "mod+z", approve: "a", reject: "r", later: "l", back: macKeys ? "ctrl+-" : "alt+arrowleft", forward: macKeys ? "ctrl+shift+_" : "alt+arrowright" }],
+    nano: ["nano", { next: "ctrl+n", prev: "ctrl+p", open: "enter", search: "ctrl+w", add: "ctrl+o", edit: "ctrl+r", labels: "ctrl+t", undo: "alt+u", approve: "a", reject: "r", later: "l", ...HISTORY_KEYS }],
+    emacs: ["Emacs", { next: "ctrl+n", prev: "ctrl+p", open: "enter", search: "ctrl+s", add: "ctrl+o", edit: "ctrl+e", labels: "ctrl+t", undo: "ctrl+/", approve: "a", reject: "r", later: "l", ...HISTORY_KEYS }],
+  };
+  // Copy, paste, quit and the like keep their usual meaning. Esc always goes back, Tab moves on.
+  const RESERVED_KEYS = new Set([...["a", "c", "v", "x", "q", "enter", "tab", "space", ...(macKeys ? ["h", "m", "w", ","] : [])].map(k => "mod+" + k), "escape", "tab", "space", "backspace", "delete", "shift+tab"].map(plainCombo));
+  let keyPreset = "aikb", ownKeys = {}, keyOf = {}, actionOf = new Map();
+
+  function plainCombo(combo) {
+    return combo && combo.replace(/^mod\+/, macKeys ? "cmd+" : "ctrl+");
+  }
+
+  /** What was pressed, such as "ctrl+w" or "j". Empty for a modifier on its own. */
+  function comboOf(e) {
+    let key = e.key === " " ? "space" : (e.key || "").toLowerCase();
+    if (!key || ["shift", "control", "alt", "meta", "dead", "process", "capslock", "altgraph"].includes(key) && !(key === "dead" && e.altKey)) return "";
+    if (e.altKey && /^(Key|Digit)/.test(e.code || "")) key = e.code.replace(/^(Key|Digit)/, "").toLowerCase();  // Option types a special letter on a Mac
+    const named = key.length > 1 || e.ctrlKey || e.metaKey || e.altKey;
+    return (e.ctrlKey ? "ctrl+" : "") + (e.altKey ? "alt+" : "") + (e.shiftKey && named ? "shift+" : "") + (e.metaKey ? "cmd+" : "") + key;
+  }
+
+  function comboWords(combo) {
+    if (!combo) return "";
+    const names = macKeys ? { ctrl: "⌃", alt: "⌥", shift: "⇧", cmd: "⌘" } : { ctrl: "Ctrl", alt: "Alt", shift: "Shift", cmd: "Win" };
+    const keys = { arrowdown: "↓", arrowup: "↑", arrowleft: "←", arrowright: "→", enter: "Enter", space: "Space" };
+    const parts = combo === "+" ? ["+"] : combo.endsWith("++") ? [...combo.slice(0, -2).split("+"), "+"] : combo.split("+");
+    const last = parts.pop();
+    return [...parts.map(p => names[p] || p), keys[last] || (last.length === 1 ? last.toUpperCase() : last.charAt(0).toUpperCase() + last.slice(1))].join(macKeys ? "" : "+");
+  }
+
+  const presetKey = action => plainCombo((KEY_PRESETS[keyPreset] || KEY_PRESETS.aikb)[1][action]);
+
+  function useKeys(saved) {
+    const [preset, own] = Array.isArray(saved) && saved[1] && typeof saved[1] === "object" ? saved : ["aikb", {}];
+    keyPreset = Object.hasOwn(KEY_PRESETS, preset) ? preset : "aikb";
+    ownKeys = { ...own };
+    keyOf = {};
+    actionOf = new Map();
+    for (const [action] of KEY_ACTIONS) {
+      const combo = Object.hasOwn(ownKeys, action) ? ownKeys[action] : presetKey(action);
+      keyOf[action] = combo && !actionOf.has(combo) && !RESERVED_KEYS.has(combo) ? combo : null;
+      if (keyOf[action]) actionOf.set(combo, action);
+    }
+  }
+  useKeys();
   let busy = false;
   let loadingMore = false;
   let totalMemories = 0;
@@ -135,6 +196,7 @@
   let guidesFirst = false; // above the apps while there is something to do, decided once for each visit
   let chosen = false; // the person went to a screen, so AIKB does not pick the first one any more
   const accessDrafts = new Map(); // access choices that are not saved yet
+  const accessOpen = new Map();
   let testQuery = "metric";
   let otherAssistants = false; // whether the ones that are not connected are shown
   let guidesDetails = false; // whether the files and lines are shown, for those who want to choose themselves
@@ -171,6 +233,16 @@
   const mainEl = $("main");
   const toastEl = $("toast");
   const srAnnounceEl = $("sr-announce");
+
+  let windowPreferences = {}, windowPreferenceWrite = Promise.resolve();
+
+  function writeWindowPreference(name, value) {
+    windowPreferences[name] = value;
+    windowPreferenceWrite = windowPreferenceWrite.then(async () => {
+      const result = await recordApi().set_window_preference(name, value);
+      if (result.status !== "ok") showToast(result.message, "warn");
+    }).catch(() => showToast("AIKB could not remember this window preference.", "warn"));
+  }
 
   function loadDraftsFromStorage(workspaceId) {
     draftStorageKey = "aikb_drafts:" + (workspaceId || "default");
@@ -306,19 +378,88 @@
     return [...order.filter(row => !inboxLater.has(row.id)), ...[...inboxLater].map(id => byId.get(id)).filter(Boolean)];
   }
 
+  let rowMenu, rowMenuOrigin, deferredDraw;
+  function closeRowMenu(restore = true) {
+    if (!rowMenu) return;
+    rowMenu.remove();
+    rowMenu = null;
+    if (restore && rowMenuOrigin.isConnected) rowMenuOrigin.focus({ preventScroll: true });
+    const pending = deferredDraw;
+    deferredDraw = null;
+    if (pending) queueMicrotask(() => { if (!rowMenu && !document.querySelector("dialog[open]")) pending(); });
+  }
+
+  function rowActions(row, single, selection, id, trigger = row) {
+    trigger.setAttribute("aria-haspopup", "menu");
+    function open(event, keyboard) {
+      if (event.target.closest("textarea, select, input:not([type=checkbox]), [contenteditable]") ||
+          document.querySelector("dialog[open]") || busy) return;
+      const group = selection?.actionsFor(id);
+      const actions = (group?.actions || single()).filter(Boolean);
+      if (!actions.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeRowMenu(false);
+      rowMenuOrigin = keyboard ? event.target : trigger;
+      const label = group ? group.count + " selected" : "Row actions";
+      const buttons = actions.map(([text, action]) => el("button", {
+        type: "button", role: "menuitem", tabindex: "-1",
+        on: () => { closeRowMenu(); action(); },
+      }, text));
+      rowMenu = el("div", { cls: "row-menu", role: "menu", "aria-label": label },
+        group ? el("div", { cls: "row-menu-count", role: "presentation", text: label }) : null, ...buttons);
+      rowMenu.addEventListener("keydown", e => {
+        if (e.key === "Escape" || e.key === "Tab") {
+          if (e.key === "Escape") e.preventDefault();
+          e.stopPropagation();
+          closeRowMenu();
+          return;
+        }
+        const current = buttons.indexOf(document.activeElement);
+        const offsets = { ArrowDown: (current + 1) % buttons.length,
+          ArrowUp: (current + buttons.length - 1) % buttons.length, Home: 0, End: buttons.length - 1 };
+        e.stopPropagation();
+        if (!Object.hasOwn(offsets, e.key)) return;
+        e.preventDefault();
+        buttons[offsets[e.key]].focus();
+      });
+      document.body.appendChild(rowMenu);
+      const anchor = trigger.getBoundingClientRect();
+      const x = keyboard ? anchor.left : event.clientX;
+      const y = keyboard ? anchor.bottom : event.clientY;
+      rowMenu.style.left = Math.max(4, Math.min(x, innerWidth - rowMenu.offsetWidth - 4)) + "px";
+      rowMenu.style.top = Math.max(4, Math.min(y, innerHeight - rowMenu.offsetHeight - 4)) + "px";
+      buttons[0].focus({ preventScroll: true });
+    }
+    row.addEventListener("contextmenu", event => open(event, false));
+    row.addEventListener("keydown", event => {
+      if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) open(event, true);
+    });
+    return row;
+  }
+
+  window.addEventListener("pointerdown", e => { if (rowMenu && !rowMenu.contains(e.target)) closeRowMenu(); }, true);
+  window.addEventListener("scroll", e => {
+    if (rowMenu && !rowMenu.contains(e.target)) closeRowMenu();
+    if (e.target === menuEl) hideMenuTip();
+  }, true);
+  window.addEventListener("resize", () => { closeRowMenu(); hideMenuTip(); });
+
   const newSelection = () => ({ rows: new Map(), anchor: null });
 
-  function selectionControls(state, rows, actions, done, selectAll = () => rows, prefix = "") {
+  function selectionControls(state, rows, actions, done, selectAll = () => rows, prefix = "", current = () => true) {
     state.done = done;
     const visible = new Map(rows);
     const boxes = new Map();
     const count = el("span", { id: prefix ? prefix + "-selected-count" : null, "aria-live": "polite" });
-    const buttons = actions.map(([label, action]) => el("button", {
+    const buttons = actions.map(([label, action]) => whenFree(el("button", {
       cls: "btn", type: "button", on: () => action([...state.rows.values()]),
-    }, label));
-    const all = el("button", { cls: "btn", type: "button", "data-focus": prefix ? prefix + "-select-all" : null,
+    }, label), () => state.rows.size > 0 && current()));
+    let selecting = false;
+    const all = whenFree(el("button", { cls: "btn", type: "button", "data-focus": prefix ? prefix + "-select-all" : null,
       on: async () => {
-        all.disabled = true;
+        selecting = true;
+        updateAvailability(all);
         try {
           const selected = await selectAll();
           if (selected) {
@@ -327,17 +468,18 @@
             sync();
           }
         } finally {
-          all.disabled = false;
+          selecting = false;
+          updateAvailability(all);
         }
       },
-    }, "Select all");
+    }, "Select all"), () => !selecting);
     const bar = el("div", { cls: "msg-selection " + prefix + "-selection", role: "group", "aria-label": "Selection" },
       count, all, ...buttons,
       el("button", { cls: "btn", type: "button", "data-focus": prefix ? prefix + "-done" : null, on: done }, "Done"));
 
     function sync() {
       count.textContent = state.rows.size + " selected";
-      buttons.forEach(button => { button.disabled = !state.rows.size; });
+      buttons.forEach(updateAvailability);
       for (const [id, input] of boxes) input.checked = state.rows.has(id);
     }
 
@@ -366,7 +508,13 @@
     }
 
     sync();
-    return { bar, checkbox };
+    const actionsFor = id => {
+      if (!current() || !state.rows.has(id)) return null;
+      return { count: state.rows.size, actions: actions.map(([label, action]) => [label, () => {
+        if (current()) action([...state.rows.values()]);
+      }]) };
+    };
+    return { bar, checkbox, actionsFor, sync };
   }
 
   function currentDraftKey() {
@@ -386,7 +534,7 @@
     if (!key) return null;
     const d = getDraft(key);
     if (!d) return null;
-    if (key === "add" && !d.text) return null;
+    if (key === "add" && !d.text && !d.topic) return null;
     return d;
   }
 
@@ -455,9 +603,13 @@
     });
   }
 
+  function unsentMessage() {
+    return composingMsg && msgDraft && Boolean(msgDraft.subject.trim() || msgDraft.body.trim() || msgDraft.other.trim());
+  }
+
   function leaveEditAndRun(fn) {
     const kept = activeDraftForLeave();
-    const unsent = composingMsg && msgDraft && Boolean(msgDraft.subject.trim() || msgDraft.body.trim());
+    const unsent = unsentMessage() ? msgDraft : null;
     if (composingMsg && !unsent) msgDraft = null;
     fn();
     if (kept) showDraftKeptToast(kept);
@@ -466,6 +618,7 @@
         label: "Continue writing",
         onClick: () => leaveEditAndRun(() => {
           view = "msg"; openMsg = null; openMemory = null; editing = false; adding = false; composingMsg = true;
+          msgDraft = unsent;
           draw();
         }),
       });
@@ -653,6 +806,12 @@
     return (records.readers && records.readers[scope]) || null;
   }
 
+  /** Anyone who can read one of the scopes can read the memory. */
+  function readersForScopes(scopes, readersFor = readersForScope) {
+    const lists = scopes.map(readersFor);
+    return lists.some(list => !list) ? null : [...new Set(lists.flat())];
+  }
+
   function showToast(msg, kind, undoRev, actionBtnSpec, undoKind) {
     if (undoRev !== undefined) {
       lastUndoRevision = undoRev || null;
@@ -680,10 +839,18 @@
         cls: "btn sm",
         type: "button",
         on: () => runUndo(undoRev, revKind),
-      }, "Undo", singleKeyShortcuts ? el("kbd", { text: "Z" }) : null);
+      }, "Undo", keyHint("undo"));
       parts.push(undoBtn);
     }
     fill(toastEl, ...parts);
+    announceToReader(msg);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastEl.hidden = true;
+    }, (undoRev || actionBtnSpec) ? 8000 : 5000);
+  }
+
+  function announceToReader(msg) {
     if (srAnnounceEl && msg) {
       const seq = ++srAnnounceSeq;
       srAnnounceEl.textContent = "";
@@ -691,10 +858,6 @@
         if (seq === srAnnounceSeq) srAnnounceEl.textContent = msg;
       });
     }
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      toastEl.hidden = true;
-    }, (undoRev || actionBtnSpec) ? 8000 : 5000);
   }
 
   // Global announce() used by backup_window.js and record_owner.js
@@ -708,10 +871,12 @@
     document.documentElement.dataset.theme = theme;
   }
 
+  const scopesOf = m => m.scopes || (m.scope ? [m.scope] : []);
+
   function allKnownScopes() {
     const set = new Set(["personal", "work"]);
     for (const s of records.scopes || []) set.add(s);
-    for (const m of records.memories || []) if (m.scope) set.add(m.scope);
+    for (const m of records.memories || []) for (const s of scopesOf(m)) set.add(s);
     for (const p of records.inbox || []) if (!p.unreadable && p.scope) set.add(p.scope);
     return [...set];
   }
@@ -728,17 +893,135 @@
     document.body.classList.toggle("slim", !pinned && (isDeepView() || window.innerWidth < 920));
   }
 
-  function goView(nextView, nextScope) {
+  const windowTrail = [];
+  let trailAt = -1, searchEntry = false, navigationVersion = 0;
+
+  function windowLocation() {
+    const location = { view, key: [view], draft: currentDraftKey(), settlingCustom };
+    if (view === "mem") {
+      Object.assign(location, { scopeFilter, tagFilter, searchQuery, showDeleted, openMemory, adding });
+      location.key.push(scopeFilter, tagFilter, searchQuery, showDeleted, openMemory?.memory, adding);
+    } else if (view === "note") {
+      Object.assign(location, { noteQuery, noteFolder, openNote, noteAt });
+      location.key.push(noteQuery, noteFolder, openNote?.path);
+    } else if (view === "msg") {
+      Object.assign(location, { msgBox, openMsg, composingMsg, draftMessage: composingMsg ? msgDraft : null });
+      location.key.push(msgBox, openMsg?.id || openMsg?.ts_utc, composingMsg);
+    } else if (view === "inbox") {
+      location.inboxId = inboxRows()[inboxAt]?.id;
+      location.key.push(location.inboxId);
+    } else if (view === "past") {
+      location.past = { typed: past.typed, app: past.app, folder: past.folder, open: past.open };
+      location.key.push(past.typed, past.app, past.folder, past.open?.key, past.open?.from);
+    } else if (view === "bot") {
+      Object.assign(location, { told, harnessOpen, harnessPlace, guideOpen });
+      location.key.push(told ? told.now || "all" : null, harnessOpen?.id, harnessPlace, guideOpen);
+    }
+    location.key = JSON.stringify(location.key);
+    return location;
+  }
+
+  function rememberLocation(searching = false, replace = false) {
+    const next = windowLocation();
+    if (windowTrail[trailAt]?.key === next.key || replace) {
+      windowTrail[trailAt] = next;
+      return;
+    }
+    if (!searching || !searchEntry) trailAt++;
+    windowTrail.splice(trailAt, windowTrail.length, next);
+    if (windowTrail.length > 100) { windowTrail.shift(); trailAt--; }
+    searchEntry = searching;
+  }
+
+  function stopNavigationReads() {
+    navigationVersion++;
+    clearTimeout(searchTimer);
+    noteAsk++;
+    pageReqId++;
+    msgReqId++;
+    meldReqId++;
+    past.read++;
+    past.ask++;
+    past.look++;
+    past.searching = false;
+    loadingMore = false;
+  }
+
+  async function travelWindow(delta) {
+    if (busy || folderRestart || updateRestarting || document.querySelector("dialog[open]")) return;
+    closeRowMenu();
+    rememberLocation();
+    const next = windowTrail[trailAt + delta];
+    if (!next) return;
+    hideMenuTip();
+    const unsaved = activeDraftForLeave() || unsentMessage() || (view === "bot" && told && toldDrafts.has(told.now || ""));
+    if (unsaved && !await recordConfirm("Leave this edit?", "Your unsaved text will be kept so you can continue later.", "Leave")) return;
+    leaveEditAndRun(() => {
+      stopNavigationReads();
+      chosen = true;
+      trailAt += delta;
+      searchEntry = false;
+      view = next.view;
+      told = null;
+      scopeFilter = next.scopeFilter || "";
+      tagFilter = next.tagFilter || "";
+      adding = Boolean(next.adding);
+      editing = !adding && Boolean(next.draft && getDraft(next.draft));
+      settlingCustom = editing ? next.settlingCustom : null;
+      shownFact = "";
+      savedSelected = memorySelected = inboxSelected = msgSelected = null;
+      openMemory = next.openMemory ? (records.memories || []).find(m => m.memory === next.openMemory.memory) || next.openMemory : null;
+      openNote = next.openNote || null;
+      openMsg = next.openMsg || null;
+      composingMsg = Boolean(next.composingMsg);
+      if (composingMsg) msgDraft = next.draftMessage;
+      if (view === "mem") {
+        searchQuery = next.searchQuery;
+        showDeleted = next.showDeleted;
+        if (!openMemory && !adding) loadMemories(false);
+      } else if (view === "note") {
+        noteQuery = next.noteQuery;
+        noteFolder = next.noteFolder;
+        noteAt = next.noteAt;
+        if (noteList.asked !== notesKey()) {
+          noteList = { ...noteList, notes: [], next: null };
+          if (!openNote) loadNotes(false);
+        }
+      } else if (view === "msg") {
+        changeMessageBox(next.msgBox);
+        if (!openMsg && !composingMsg) loadMessagesView(false);
+      } else if (view === "inbox") {
+        inboxAt = Math.max(0, inboxRows().findIndex(p => p.id === next.inboxId));
+      } else if (view === "past") {
+        const sameSearch = past.typed === next.past.typed && past.app === next.past.app && past.folder === next.past.folder;
+        if (!sameSearch) Object.assign(past, { list: null, found: [], after: null });
+        Object.assign(past, next.past, { words: next.past.typed.trim(), searching: false });
+      } else if (view === "bot") {
+        ({ told, harnessOpen, harnessPlace, guideOpen } = next);
+      }
+      rememberLocation(false, true);
+      draw(openNote || openMemory || openMsg || (view === "past" && past.open) ? "back" : undefined);
+      if (view === "past" && !past.open) past.words ? searchPast() : loadPast(false);
+      if (view === "meld") loadMeld();
+      if (view === "bot" && !harnesses) loadHarnesses();
+    });
+  }
+
+  function goView(nextView, nextScope, chooseAccess, notePath, nextTag) {
+    if (trailAt < 0) rememberLocation();
+    searchEntry = false;
+    stopNavigationReads();
     leaveEditAndRun(() => {
       chosen = true;
       view = nextView; told = null;
       scopeFilter = nextScope || "";
+      tagFilter = nextTag || "";
       openMemory = null;
       openMsg = null;
       openNote = null;
       composingMsg = false;
       msgAt = 0;
-      savedSelected = memorySelected = inboxSelected = null;
+      savedSelected = memorySelected = inboxSelected = msgSelected = null;
       editing = false;
       settlingCustom = null;
       adding = false;
@@ -746,6 +1029,7 @@
       listAt = 0;
       menuEl.classList.remove("open");
       if (view === "mem") {
+        draw();
         loadMemories(false);
       } else if (view === "msg") {
         draw();
@@ -761,13 +1045,16 @@
       } else if (view === "note") {
         noteAt = 0;
         draw();
-        loadNotes(false);
+        if (notePath) readNote({ path: notePath });
+        else loadNotes(false);
       } else {
         draw();
         if (view === "bot") {
           harnessOpen = guides = null;
           guideOpen = "";
-          loadHarnesses();
+          loadHarnesses().then(() => {
+            if (chooseAccess && view === "bot" && !told) openFirstAccess();
+          });
         }
       }
     });
@@ -777,12 +1064,60 @@
   // Menu
   // --------------------------------------------------------------------------
 
+  const sectionHints = {
+    inbox: "Review the memories your assistants suggest saving.",
+    msg: "Read and send messages between you and your assistants.",
+    meld: "See what your assistants are working on and what they’ve reported.",
+    past: "Search past sessions AIKB keeps from your assistants.",
+    mem: "See the short facts your assistants remember.",
+    note: "Longer text files your assistants can search. Memories are the short facts they remember.",
+    bot: "Connect your assistants and choose what each can read or save.",
+    sync: "Keep your AIKB up to date across computers and make backups.",
+    set: "Choose how AIKB looks and works on this computer.",
+    help: "Find help, check for updates, or get in touch with support.",
+  };
+  const menuTip = el("div", { cls: "window-tooltip", id: "section-tooltip", role: "tooltip", hidden: true });
+  document.body.appendChild(menuTip);
+  let tipTimer, tipTarget;
+
+  function hideMenuTip() {
+    clearTimeout(tipTimer);
+    menuTip.hidden = true;
+    tipTarget = null;
+  }
+
+  function scheduleMenuTip(button, text) {
+    hideMenuTip();
+    tipTarget = button;
+    menuTip.textContent = text;
+    tipTimer = setTimeout(() => {
+      if (tipTarget !== button || !button.isConnected) return;
+      menuTip.hidden = false;
+      const bounds = button.getBoundingClientRect();
+      menuTip.style.left = menuEl.getBoundingClientRect().right + 8 + "px";
+      menuTip.style.top = Math.max(4, Math.min(bounds.top, innerHeight - menuTip.offsetHeight - 4)) + "px";
+    }, 380);
+  }
+
+  function sectionHint() {
+    const text = sectionHints[view];
+    const key = "hide-hint:" + view;
+    if (!text || windowPreferences[key]) return null;
+    return el("div", { cls: "section-hint" }, el("span", { text }),
+      el("button", { cls: "btn sm", type: "button", "aria-label": "Hide this section hint", on: event => {
+        writeWindowPreference(key, true);
+        event.currentTarget.parentElement.remove();
+        mainEl.focus({ preventScroll: true });
+      } }, "Hide"));
+  }
+
   function menuItem(icon, label, count, targetView, extra, hint) {
-    const active = view === targetView && !scopeFilter;
-    return el("button", {
+    const active = view === targetView && !scopeFilter && !tagFilter;
+    const button = el("button", {
       cls: "mi",
       type: "button",
       "aria-current": active ? "page" : null,
+      "data-menu-view": targetView,
       title: label,
       on: () => goView(targetView, ""),
       ...extra,
@@ -793,9 +1128,24 @@
       hint ? el("i", { text: hint }) : null,
       (targetView === "inbox" || targetView === "msg") && count > 0 ? el("span", { cls: "pip", "aria-hidden": "true" }) : null
     );
+    const text = sectionHints[targetView];
+    const description = el("span", { hidden: true, id: "section-description-" + targetView, text });
+    button.setAttribute("aria-label", label + (count ? " (" + count + ")" : ""));
+    button.setAttribute("aria-describedby", description.id);
+    button.appendChild(description);
+    const title = button.title;
+    button.addEventListener("mouseenter", () => { button.title = ""; scheduleMenuTip(button, text); });
+    button.addEventListener("mouseleave", () => {
+      button.title = title;
+      if (document.activeElement !== button) hideMenuTip();
+    });
+    button.addEventListener("focus", () => scheduleMenuTip(button, text));
+    button.addEventListener("blur", () => { if (tipTarget === button) hideMenuTip(); });
+    return button;
   }
 
   function drawMenu() {
+    hideMenuTip();
     const inboxCount = (records.inbox || []).length;
     const savedCount = (records.new || []).length;
     const memCount = records.active_count || 0;
@@ -820,12 +1170,13 @@
       msgMeta.available ? menuItem("meld", "Mind Meld", 0, "meld") : null,
       (records.settings || {}).keep_history || records.history_kept ? menuItem("past", "History", 0, "past") : null,
       menuItem("mem", "Memories", memCount, "mem"),
-      menuItem("note", "Notes", noteList.total, "note"),
+      noteList.total || noteList.guides || noteList.message || view === "note" ? menuItem("note", "Notes", noteList.total, "note") : null,
       menuItem("bot", "Assistants", 0, "bot"),
       menuItem("sync", "Sync and backup", 0, "sync"),
       el("div", { cls: "menu-gap" }),
-      el("div", { cls: "menu-section-label", text: "Scopes" }),
-      ...scopes.map(s => el("button", {
+      el("div", { cls: "menu-section-label menu-section-row" }, "Scopes",
+        whenFree(el("button", { cls: "ic", type: "button", title: "Add a scope", "aria-label": "Add a scope", "data-focus": "scope-add", on: () => addScope() }, iconSvg("plus")))),
+      ...scopes.map(s => rowActions(el("button", {
         cls: "mi",
         type: "button",
         "aria-current": (view === "mem" && scopeFilter === s) ? "page" : null,
@@ -834,7 +1185,13 @@
       },
         el("span", { cls: scopeDotClass(s), "aria-hidden": "true" }),
         el("b", { text: recordScope(s) })
-      )),
+      ), () => scopeActions(s))),
+      (records.tags || []).length ? el("div", { cls: "menu-section-label", text: "Tags" }) : null,
+      ...[...(records.tags || [])].sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag)).slice(0, MENU_TAGS).map(t => el("button", {
+        cls: "mi mi-tag", type: "button", title: t.tag,
+        "aria-current": view === "mem" && sameTag(tagFilter, t.tag) ? "page" : null,
+        on: () => goView("mem", "", null, null, t.tag),
+      }, el("span", { cls: "tag-mark", "aria-hidden": "true", text: "#" }), el("b", { text: t.tag }), el("i", { text: String(t.count) }))),
       el("div", { cls: "sp" }),
       newerVersion ? el("button", { cls: "mi", type: "button", id: "menu-update", title: "AIKB " + newerVersion + " is out", "aria-label": "New version: AIKB " + newerVersion + " is out", on: () => goView("help", "") },
         iconSvg("down"), el("b", { text: "New version" }), el("span", { cls: "pip", "aria-hidden": "true" })) : null,
@@ -848,20 +1205,116 @@
   // Shared Controls
   // --------------------------------------------------------------------------
 
-  function keyHint(k) {
-    if (!k) return null;
-    if (k.length === 1 && !singleKeyShortcuts) return null;
-    return el("kbd", { text: k });
+  let keysOpen = false;
+  let takingKey = null;  // the action that waits for its new key
+
+  const keyList = actions => actions.filter(a => keyOf[a]).map(a => comboWords(keyOf[a]) + " " + KEY_ACTIONS.find(([id]) => id === a)[1].replace(/^Inbox: ./, w => w.slice(-1).toUpperCase())).join(" · ");
+
+  function shortcutSettings() {
+    const preset = el("select", { id: "setting-key-preset", cls: "field-select", "data-focus": "setting-key-preset", "aria-label": "Shortcut preset" },
+      ...Object.entries(KEY_PRESETS).map(([id, [name]]) => el("option", { value: id, text: name })));
+    preset.value = keyPreset;
+    const save = (id, own) => {
+      useKeys([id, own]);
+      writeWindowPreference("shortcuts", [keyPreset, ownKeys]);
+    };
+    preset.addEventListener("change", async () => {
+      if (Object.keys(ownKeys).length && !await recordConfirm("Use the " + KEY_PRESETS[preset.value][0] + " keys?", "The keys you chose yourself are replaced.", "Use them")) {
+        preset.value = keyPreset;
+        return;
+      }
+      save(preset.value, {});
+      draw("setting-key-preset");
+    });
+    const said = el("p", { cls: "muted", id: "key-said", role: "status" });
+    const rows = KEY_ACTIONS.map(([action, words]) => {
+      const button = el("button", { cls: "btn sm", type: "button", "data-key-action": action, "data-focus": "key-" + action,
+        "aria-label": words + ": " + (comboWords(keyOf[action]) || "no key") + ". Change" }, comboWords(keyOf[action]) || "None");
+      const stop = () => { takingKey = null; draw("key-" + action); };
+      button.addEventListener("click", () => {
+        takingKey = action;
+        button.textContent = "Press a key…";
+        said.textContent = "Esc keeps the old key. Backspace takes it away.";
+      });
+      button.addEventListener("blur", () => { if (takingKey === action) { takingKey = null; button.textContent = comboWords(keyOf[action]) || "None"; said.textContent = ""; } });
+      button.addEventListener("keydown", async e => {
+        if (takingKey !== action) return;
+        if (e.key === "Tab") return;
+        e.preventDefault();
+        e.stopPropagation();
+        const combo = comboOf(e);
+        if (!combo || e.repeat) return;
+        if (combo === "escape") return stop();
+        if (combo !== "backspace") {
+          const other = actionOf.get(combo);
+          if (RESERVED_KEYS.has(combo) || (combo === "enter" && action !== "open")) { said.textContent = comboWords(combo) + " already does something else on your computer. Press another key."; return; }
+          if (other && other !== action) { said.textContent = comboWords(combo) + " is used for “" + KEY_ACTIONS.find(([id]) => id === other)[1] + "”. Press another key."; return; }
+        }
+        const own = { ...ownKeys, [action]: combo === "backspace" ? null : combo };
+        if (own[action] === presetKey(action)) delete own[action];
+        takingKey = null;
+        save(keyPreset, own);
+        draw("key-" + action);
+      });
+      return el("div", { cls: "key-row" }, el("span", { text: words }), button);
+    });
+    const details = el("details", { cls: "key-details", id: "key-details" }, el("summary", { text: "Change single keys" }), el("div", { cls: "key-grid" }, ...rows), said,
+      Object.keys(ownKeys).length ? el("button", { cls: "btn sm", type: "button", on: () => { save(keyPreset, {}); draw("setting-key-preset"); } }, "Back to the " + KEY_PRESETS[keyPreset][0] + " keys") : null);
+    details.open = keysOpen;
+    details.addEventListener("toggle", () => { keysOpen = details.open; });
+    return el("div", { cls: "setting-row setting-keys" },
+      el("div", { cls: "setting-info" },
+        el("div", { cls: "setting-title", text: "Keyboard shortcuts" }),
+        el("div", { cls: "setting-desc", text: "Start from the keys you know, then change any of them." })),
+      el("div", {}, preset),
+      details);
   }
 
-  function actionBtn(label, k, onClick, variant, extra) {
-    return el("button", {
+  function keyHint(k) {
+    if (!k) return null;
+    const combo = Object.hasOwn(keyOf, k) ? keyOf[k] : k;
+    if (!combo || (combo.length === 1 && !singleKeyShortcuts)) return null;
+    return el("kbd", { text: combo === k ? k : comboWords(combo) });
+  }
+
+  let waiting = new Set(), waitingFocus = null;
+  const availableWhenFree = new WeakMap();
+
+  function startAction() {
+    busy = true;
+    waitingFocus = document.activeElement;
+    for (const button of document.querySelectorAll("button")) {
+      if (availableWhenFree.has(button)) updateAvailability(button);
+    }
+  }
+
+  function release() {
+    busy = false;
+    for (const button of waiting) updateAvailability(button);
+    if (waitingFocus?.isConnected && document.activeElement === document.body) waitingFocus.focus({ preventScroll: true });
+    waiting.clear();
+    waitingFocus = null;
+  }
+
+  function updateAvailability(button) {
+    if (busy) waiting.add(button);
+    button.disabled = busy || !availableWhenFree.get(button)();
+  }
+
+  function actionBtn(label, k, onClick, variant, extra, available) {
+    const button = el("button", {
       cls: "btn" + (variant ? " " + variant : ""),
       type: "button",
-      disabled: busy,
       on: onClick,
       ...(extra || {}),
     }, label, keyHint(k));
+    return extra && "disabled" in extra ? button : whenFree(button, available);
+  }
+
+  function whenFree(button, available = () => true) {
+    availableWhenFree.set(button, available);
+    updateAvailability(button);
+    return button;
   }
 
   function wideToggleBtn() {
@@ -880,22 +1333,42 @@
 
   let overviewTurn = 0, overviewShown = 0;
 
-  async function refreshOverview(keepSelection, focusTarget) {
+  let overviewKeeps = false, overviewRun = null;
+
+  /** Ends when the newest answer is on the screen, also for the caller of an older one. */
+  function refreshOverview(keepSelection, focusTarget) {
+    if (keepSelection) overviewKeeps = true;
+    return overviewRun = readOverview(focusTarget);
+  }
+
+  async function readOverview(focusTarget) {
     for (const [memory, read] of choicesCache) if (read.status === "error") choicesCache.delete(memory);
     const turn = ++overviewTurn;
     const now = await recordApi().get_overview();
-    if (turn > overviewShown) {  // an answer older than the one already here is out of date
-      overviewShown = turn;
-      STATE = now;
-    }
-    if (STATE.workspace && STATE.workspace.workspace_id) {
-      loadDraftsFromStorage(STATE.workspace.workspace_id);
+    if (turn < overviewShown) return overviewRun;  // an answer older than the one already here is out of date
+    overviewShown = turn;
+    STATE = now;
+    const workspaceId = STATE.workspace?.workspace_id;
+    if (workspaceId) loadDraftsFromStorage(workspaceId);
+    if (foldWorkspace !== workspaceId) {
+      noteReview = null;
+      noteSelection = null;
+      noteMode = "todo";
+      foldWorkspace = workspaceId;
+      windowPreferences = STATE.workspace?.window_preferences || {};
+      useKeys(windowPreferences.shortcuts);
+      const folded = windowPreferences["notes-fold"];
+      const [all, exceptions] = Array.isArray(folded) && Array.isArray(folded[1]) ? folded : [false, []];
+      foldAllNotes = all;
+      foldedNotes = new Set(exceptions);
     }
     const prefs = STATE.prefs || {};
     applyTheme(prefs.theme || "dark");
     singleKeyShortcuts = prefs.single_key_shortcuts !== false;
-    if (STATE.workspace && STATE.workspace.records && !searchQuery && !scopeFilter && !showDeleted && sorts.mem.value === "newest") {
+    if (STATE.workspace && STATE.workspace.records && !searchQuery && !scopeFilter && !tagFilter && !showDeleted && sorts.mem.value === "newest") {
+      pageReqId++;  // a list that was asked for earlier no longer counts
       records = STATE.workspace.records;
+      recordScopeNames = records.scope_names || {};
       memoryListKey = memoryKey();
       if (typeof records.total_memories === "number") {
         totalMemories = records.total_memories;
@@ -905,11 +1378,12 @@
     } else {
       await loadMemories(false, true);
     }
-    if (keepSelection && openMemory) {
+    if (overviewKeeps && openMemory) {
       const was = openMemory;
       openMemory = (records.memories || []).find(m => m.memory === openMemory.memory) || null;
       if (!openMemory) { settlingCustom = null; if (view === "mem") editing = false; leftTheList(was); }
     }
+    overviewKeeps = false;
     const inboxLen = (records.inbox || []).length;
     if (inboxAt >= inboxLen) inboxAt = Math.max(0, inboxLen - 1);
     if (recordApi() && typeof recordApi().messages_summary === "function") {
@@ -941,7 +1415,8 @@
         scopeFilter,
         showDeleted,
         append ? records.next_page : null,
-        sorts.mem.value
+        sorts.mem.value,
+        tagFilter
       );
       if (req !== pageReqId || key !== memoryKey()) return;
       memoryListKey = key;
@@ -951,11 +1426,13 @@
           memories: [...(records.memories || []), ...(res.memories || [])],
           rejections: [...(records.rejections || []), ...(res.rejections || [])],
         };
+        recordScopeNames = records.scope_names || {};
         if ((records.memories || []).length > totalMemories) {
           totalMemories = records.memories.length;
         }
       } else {
         records = res;
+        recordScopeNames = records.scope_names || {};
         if (typeof res.total_memories === "number") {
           totalMemories = res.total_memories;
         } else {
@@ -970,8 +1447,13 @@
       const inboxLen = (records.inbox || []).length;
       if (inboxAt >= inboxLen) inboxAt = Math.max(0, inboxLen - 1);
       if (skipDraw) return;
-      if (openMemory && !editing) drawInPlace();  // opened while the list was still loading
-      else draw();
+      // The list can arrive late, when someone already went on: a button or row keeps the focus too.
+      if (view === "mem" && adding && $("add-who")) {  // the list is not on screen, so what is being written stays untouched
+        drawMenuInPlace();
+        $("add-who").dispatchEvent(new Event("readers"));
+      }
+      else if (/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName)) drawAroundCursor();
+      else drawInPlace();
     } finally {
       if (append) loadingMore = false;
     }
@@ -997,14 +1479,21 @@
       showToast(preview.message || "This looks like a password, key or hidden instruction, so AIKB did not save it.", "err");
       return false;
     }
-    return verdict.status !== "warn" || await recordConfirm("Review before saving", verdict.reasons.join("\n"), "Save");
+    return verdict.status !== "warn" || await recordConfirm("Review before saving", verdict.reasons.map(recordReason).join("\n"), "Save");
   }
 
-  async function undoRevision(revision) {
+  async function undoRevision(revision, kind) {
     let preview = await recordApi().record_preview_undo(revision);
     while (preview.status === "ok" || preview.status === "confirmation_required") {
       if (preview.needs_confirmation || preview.status === "confirmation_required") {
-        const summary = formatAffected(preview);
+        const who = accessWords(preview, Object.keys(preview.changes || {}).length > 1);
+        const summary = [formatAffected(preview), who].filter(Boolean).join("\n");
+        if (kind === "labels" && !summary && preview.status === "ok") {
+          const result = await recordApi().record_undo(revision, preview.confirmation);
+          if (result.status !== "confirmation_required") return result;
+          preview = result;
+          continue;
+        }
         if (!await recordConfirm("Undo this change?",
           (preview.warning || "This may affect later changes.") + (summary ? "\n" + summary : ""), "Undo")) return null;
       }
@@ -1015,12 +1504,16 @@
     return preview;
   }
 
+  let undoWaits = false;
   async function runUndo(revision, undoKind) {
-    if (!revision || busy) return;
+    if (!revision || undoWaits || document.querySelector("dialog[open]")) return;
     const kind = undoKind || (revision === lastUndoRevision ? lastUndoKind : null);
-    busy = true;
+    undoWaits = true;  // Undo is offered while the list still refreshes
+    while (busy) await new Promise(done => setTimeout(done, 50));
+    undoWaits = false;
+    startAction();
     try {
-      const res = await undoRevision(revision);
+      const res = await undoRevision(revision, kind);
       if (!res) return;
       if (res.status === "ok") {
         historyCache.clear();
@@ -1041,13 +1534,14 @@
         }
         showToast(msg, "ok", res.undoable ? res.revision : null, null, "undo");
         await refreshOverview(true);
+        if (kind === "note-memories") await loadNotes(false);
       } else {
         showToast(res.status === "already_undone" ? "Already undone." : res.message || "Undo unavailable.", "warn");
       }
     } catch (e) {
       showToast("Could not undo that change. Refresh and try again.", "err");
     } finally {
-      busy = false;
+      release();
       draw("primary");
     }
   }
@@ -1066,7 +1560,12 @@
       );
       if (!ok) return;
     }
-    busy = true;
+    const labels = action === "approve" && chosenLabels("inbox:" + proposal.id);
+    if (labels && !labels.scopes.length) return showToast(scopeRequired, "warn");
+    const scopes = labels && (labels.scopes.length !== 1 || labels.scopes[0] !== proposal.scope) ? labels.scopes : null;
+    const tags = labels ? tagsForSave(labels) : [];
+    let redraw = false;
+    startAction();
     try {
       if (action === "later") {
         const res = await recordApi().record_inbox_decide(proposal.id, "later");
@@ -1079,6 +1578,7 @@
         editing = false;
         shownFact = "";
         showToast("Moved to the end of your inbox.", "");
+        redraw = true;
         return;
       }
 
@@ -1087,14 +1587,14 @@
         action,
         editedText === undefined ? null : editedText,
         proposal.seen || null,
-        confirmed, topic
+        confirmed, topic, scopes, tags.length ? tags : null
       );
 
       let res = await callDecide(null);
       if (res.status === "confirm") {
         const ok = await recordConfirm(
           action === "reject" ? "Review before rejecting" : "Review before saving",
-          (res.reasons || []).join("\n"),
+          (res.reasons || []).map(recordReason).join("\n"),
           action === "reject" ? "Reject" : "Approve"
         );
         if (!ok) return;
@@ -1104,7 +1604,7 @@
       if (res.status === "changed") {
         showToast(res.message || "This suggestion changed. Review it again.", "warn");
         shownFact = "";
-        await refreshOverview(false);
+        await refreshOverview(false, "primary");
         return;
       }
 
@@ -1113,15 +1613,16 @@
         return;
       }
 
-      // Only after API confirmed status === "ok"
       clearDraft("inbox:" + proposal.id);
+      clearDraft(labelDraftKey("inbox:" + proposal.id));
+      redraw = true;
       editing = false;
       shownFact = "";
       historyCache.clear();
       const firstChange = (res.changes || [])[0];
       const undoRev = firstChange && firstChange.revision ? firstChange.revision : null;
       const defaultMsg = action === "approve"
-        ? "Saved to " + recordScope(proposal.scope)
+        ? "Saved to " + (scopes || [proposal.scope]).map(recordScope).join(" + ")
         : action === "reject" ? "Rejected" : "Discarded";
       showToast((firstChange && firstChange.message) || defaultMsg, "ok", undoRev, null, action);
 
@@ -1147,8 +1648,8 @@
     } catch (e) {
       showToast("Could not complete that action. Refresh and try again.", "err");
     } finally {
-      busy = false;
-      draw("primary");
+      release();
+      if (redraw) draw("primary");
     }
   }
 
@@ -1174,12 +1675,11 @@
     }
 
     if (settlingCustom) {
-      busy = true;
+      startAction();
       try {
         if (!await mayKeep(text, topic)) return input.focus();
-        const res = await recordApi().record_settle(
-          settlingCustom.memory, text, settlingCustom.scope, settlingCustom.tips, true, topic
-        );
+        const res = await settle(settlingCustom.memory, text, settlingCustom.scopes || [settlingCustom.scope], settlingCustom.tips, topic);
+        if (!res) return input.focus();
         if (res.status !== "ok") {
           showToast(res.message || "AIKB could not confirm that this was saved. Look at your list before you try again.", "err");
           await refreshOverview(true);
@@ -1193,14 +1693,14 @@
         showToast("Your choice was saved.", "ok");
         await refreshOverview(true);
       } finally {
-        busy = false;
+        release();
         draw();
       }
       return;
     }
 
     if (!openMemory) return;
-    busy = true;
+    startAction();
     try {
       if (!await mayKeep(text, topic)) return input.focus();
       const res = await recordApi().record_replace(openMemory.memory, text, openMemory.tips, true, topic);
@@ -1218,7 +1718,7 @@
     } catch (e) {
       showToast("Could not save changes. Refresh and try again.", "err");
     } finally {
-      busy = false;
+      release();
       draw();
     }
   }
@@ -1231,7 +1731,7 @@
       "Delete"
     );
     if (!ok) return;
-    busy = true;
+    startAction();
     try {
       const res = await recordApi().record_delete(memory.memory, memory.tips);
       if (res.status !== "ok") {
@@ -1248,7 +1748,7 @@
     } catch (e) {
       showToast("AIKB could not confirm that this was deleted. Look at your list before you try again.", "err");
     } finally {
-      busy = false;
+      release();
       draw("list-row");
     }
   }
@@ -1259,8 +1759,11 @@
     const scopeEl = $("add-scope");
     if (!textEl || !scopeEl) return;
     const text = textEl.value;
-    let scope = scopeEl.value;
-    if (scope === "new") {
+    const labels = chosenLabels("add");
+    const selected = labels?.scopes || [scopeEl.value];
+    if (!selected.length) return;
+    let projectScope;
+    if (selected.includes("new")) {
       const projEl = $("add-project");
       const project = projectSlug(projEl ? projEl.value : "");
       if (!/^[a-z0-9][a-z0-9_-]{0,58}$/.test(project)) {
@@ -1268,10 +1771,13 @@
         if (projEl) projEl.focus();
         return;
       }
-      scope = "work/" + project;
+      projectScope = "work/" + project;
     }
+    const scopes = [...new Set(selected.map(scope => scope === "new" ? projectScope : scope))];
+    const tags = labels ? tagsForSave(labels) : [];
+    const scope = scopes[0];
 
-    busy = true;
+    startAction();
     try {
       const topic = addPasteMode ? "" : $("add-topic")?.value.trim() ?? "";
       const preview = await recordApi().record_screen(text, addPasteMode, topic);
@@ -1286,30 +1792,32 @@
       }
       const flagged = preview.items.filter(item => item.status !== "clean");
       if (flagged.length) {
-        const summary = flagged.map(item => item.text + "\n" + item.reasons.join("\n")).join("\n\n");
+        const summary = flagged.map(item => item.text + "\n" + item.reasons.map(recordReason).join("\n")).join("\n\n");
         const ok = await recordConfirm("Review before saving", summary + (flagged.some(item => item.status === "blocked") ? "\n\nBlocked text will be skipped." : ""), "Save");
         if (!ok) return;
       }
-      const res = await recordApi().record_add(text, scope, addPasteMode, true, topic);
+      const res = await recordApi().record_add(text, scope, addPasteMode, true, topic,
+        scopes.length > 1 ? scopes : null, tags.length ? tags : null);
       if (res.status !== "ok" && !(res.changes && res.changes.length)) {
         showToast(res.message || "AIKB could not confirm that this was saved. Look at your list before you try again.", "err");
         return;
       }
       if (res.status === "ok") {
         clearDraft("add");
+        clearDraft(labelDraftKey("add"));
         addProjectValue = "";
+        adding = false;
+        addScopeValue = scope;
       }
-      adding = false;
-      addScopeValue = scope;
       const ch = (res.changes || []).find(c => c.revision);
       const summaryMsg = res.message || (res.changes || []).map(c => c.message).join(". ") || "Saved.";
       showToast(summaryMsg, res.status === "ok" ? "ok" : "warn", ch && ch.revision);
-      await refreshOverview(false);
+      if (res.status === "ok") await refreshOverview(false, "add-btn");
+      else await loadMemories(false);
     } catch (e) {
       showToast("AIKB could not confirm that this was saved. Look at your list before you try again.", "err");
     } finally {
-      busy = false;
-      draw();
+      release();
     }
   }
 
@@ -1332,8 +1840,10 @@
   }
 
   function renderFactsLine(container, opts) {
-    const { scope, whoPrefix, sourceLabel, sourceDetail, dateLabel, memoryId } = opts;
-    const readers = readersForScope(scope);
+    const { whoPrefix, sourceLabel, sourceDetail, dateLabel, memoryId } = opts;
+    const scopes = opts.scopes || [opts.scope];
+    const scopeWords = scopes.map(recordScope).join(" + ");
+    const readers = readersForScopes(scopes);
     const whoText = !readers ? UNCHECKED : readers.length
       ? formatReaders(readers) + " " + whoPrefix
       : "Only you " + whoPrefix;
@@ -1347,7 +1857,7 @@
     const row = el("div", { cls: "facts" },
       factBtn("who", whoText),
       sourceLabel ? factBtn("src", sourceLabel) : null,
-      factBtn("scope", recordScope(scope)),
+      factBtn("scope", scopeWords),
       memoryId ? factBtn("hist", "History") : null
     );
     container.appendChild(row);
@@ -1359,7 +1869,7 @@
       more.appendChild(el("p", {
         text: !readers ? UNCHECKED + ". See Assistants for what each one is allowed to read." : readers.length
           ? "Through AIKB search: " + readers.map(assistantName).join(", ") + "."
-          : "Only you. No assistant currently has access to " + recordScope(scope) + ".",
+          : "Only you. No assistant currently has access to " + scopeWords + ".",
       }));
       more.appendChild(el("p", {
         text: "This covers AIKB's own search only. An assistant with access to your files can read them anyway.",
@@ -1368,7 +1878,7 @@
       more.appendChild(el("p", { text: sourceDetail || sourceLabel }));
       if (dateLabel) more.appendChild(el("p", { text: dateLabel }));
     } else if (shownFact === "scope") {
-      more.appendChild(el("p", { text: "Scope: " + recordScope(scope) + " (" + scope + ")." }));
+      more.appendChild(el("p", { text: scopes.length > 1 ? "In " + scopes.length + " scopes: " + scopes.map(recordScope).join(", ") + ". An assistant that can read any of them can read this." : "Scope: " + scopeWords + "." }));
     } else if (shownFact === "hist" && memoryId) {
       const detail = historyCache.get(memoryId);
       if (!detail) {
@@ -1425,7 +1935,7 @@
 
   async function changeSaved(action, rows) {
     if (busy || !rows.length) return;
-    busy = true;
+    startAction();
     try {
       const api = recordApi();
       if (action === "Keep") {
@@ -1464,7 +1974,7 @@
     } catch (error) {
       showToast(error.message || "Check the list and try again.", "warn");
     } finally {
-      busy = false;
+      release();
       draw();
     }
   }
@@ -1472,7 +1982,7 @@
   function drawSaved() {
     const rows = records.new || [];
     if (!rows.length) return null;
-    const button = (label, on) => el("button", { cls: "btn sm", type: "button", on }, label);
+    const button = (label, on) => actionBtn(label, "", on, "sm");
     const visible = rows.map(row => [row.memory, row]);
     if (savedSelected) {
       const present = new Set(visible.map(([id]) => id));
@@ -1487,11 +1997,13 @@
         on: () => { savedSelected = newSelection(); draw("saved-select-all"); } }, "Select"));
     for (const row of rows) {
       const input = selection?.checkbox(row.memory, row.text);
-      section.append(el("div", { cls: "item-box" },
+      const savedActions = ["Keep", "Edit", "Remove"].map(action => [action, () => changeSaved(action, [row])]);
+      const item = el("div", { cls: "item-box", tabindex: input ? null : "0" },
         el("p", { cls: "saved-text" }, input, row.text),
         el("p", { cls: "muted", text: [assistantName(row.assistant), recordScope(row.scope), recordDate(row.at)].join(" · ") }),
         !savedSelected ? el("div", { cls: "btn-row" },
-          ...["Keep", "Edit", "Remove"].map(action => button(action, () => changeSaved(action, [row])))) : null));
+          ...savedActions.map(([label, run]) => button(label, run))) : null);
+      section.append(rowActions(item, () => [copyTextAction(row.text), ...savedActions], selection, row.memory, input || item));
     }
     return section;
   }
@@ -1505,7 +2017,11 @@
 
   async function changeInbox(action, rows) {
     if (busy) return;
-    busy = true;
+    const changed = action === "approve" ? rows.filter(changedProposal).length : 0;
+    const left = changed ? " " + changed + (changed === 1 ? " has changes of yours. Open it to approve it." : " have changes of yours. Open them to approve them.") : "";
+    if (changed) rows = rows.filter(row => !changedProposal(row));
+    if (!rows.length) return showToast(left.trim(), "warn");
+    startAction();
     try {
       const result = await recordApi().record_inbox_decide_many(rows.map(({id, seen}) => ({id, seen})), action);
       if (result.status !== "ok") throw new Error(result.message);
@@ -1513,12 +2029,17 @@
       historyCache.clear();
       showToast(result.count + (action === "approve" ? " approved." : " rejected.") +
         (result.closer ? " " + result.closer + (result.closer === 1 ? " needs" : " need") + " a closer look." : "") +
-        (result.skipped ? " " + result.skipped + " skipped." : ""), "ok", null);
+        (result.skipped ? " " + result.skipped + " skipped." : "") + left, "ok", null);
       await refreshOverview(false, "inbox-done");
+      const still = new Set((records.inbox || []).map(row => row.id));
+      for (const { id } of rows) if (!still.has(id)) {
+        clearDraft("inbox:" + id);
+        clearDraft(labelDraftKey("inbox:" + id));
+      }
     } catch (error) {
       showToast(error.message || "Could not review suggestions.", "warn");
     } finally {
-      busy = false;
+      release();
     }
   }
 
@@ -1532,6 +2053,21 @@
     });
     const refresh = el("button", { cls: "ic", type: "button", title: "Refresh",
       on: () => refreshOverview(false) }, iconSvg("refresh"), "Refresh");
+    function proposalActions(proposal, at) {
+      function open(edit = false) {
+        inboxAt = at;
+        inboxSelected = savedSelected = null;
+        editing = edit;
+        shownFact = "";
+        draw(edit ? undefined : "primary");
+      }
+      return proposal.unreadable ? [["Discard", () => decideInbox(proposal, "discard")]] : [
+        ["Open", () => open()], copyTextAction(proposal.text),
+        chosenLabels("inbox:" + proposal.id)?.scopes.length === 0 || (inboxSelected && changedProposal(proposal)) ? null : ["Approve", () => decideInbox(proposal, "approve")],
+        ["Edit", () => open(true)], ["Reject", () => decideInbox(proposal, "reject")],
+        ["Later", () => decideInbox(proposal, "later")],
+      ];
+    }
     if (inboxSelected) {
       const rows = inboxRows(sorts.inbox.value, false).filter(row => !row.unreadable);
       const present = new Set(rows.map(row => row.id));
@@ -1542,9 +2078,12 @@
       return [
         el("div", { cls: "top" }, el("h1", { text: "Inbox" }), el("div", { cls: "sp" }), sort, refresh),
         el("div", { cls: "body" }, selection.bar,
-          ...rows.map(row => el("div", { cls: "row row-static" },
-            selection.checkbox(row.id, row.text), el("span", { cls: "row-text", text: row.text }),
-            el("small", { text: [assistantName(row.assistant), recordScope(row.scope), recordDate(row.at)].join(" · ") }))),
+          ...rows.map(row => {
+            const check = selection.checkbox(row.id, row.text);
+            const item = el("div", { cls: "row row-static" }, check, el("span", { cls: "row-text", text: row.text }),
+              el("small", { text: [assistantName(row.assistant), recordScope(row.scope), recordDate(row.at)].join(" · ") }));
+            return rowActions(item, () => proposalActions(row, inbox.findIndex(p => p.id === row.id)), selection, row.id, check);
+          }),
           !rows.length ? el("p", { cls: "muted", text: "No suggestions to select." }) : null, drawSaved()),
       ];
     }
@@ -1585,13 +2124,13 @@
         type: "button",
         disabled: inboxAt <= 0,
         on: () => step(-1),
-      }, "Previous", keyHint("K")),
+      }, "Previous", keyHint("prev")),
       el("button", {
         cls: "ic",
         type: "button",
         disabled: inboxAt >= inbox.length - 1,
         on: () => step(1),
-      }, "Next", keyHint("J"))
+      }, "Next", keyHint("next"))
     );
 
     const readBox = el("div", { cls: "read" });
@@ -1601,6 +2140,7 @@
         text: "A suggestion could not be read. Its file is damaged and cannot be shown.",
       }));
     } else {
+      if (proposal.source) readBox.appendChild(el("p", { cls: "muted", text: "From: " + proposal.source.note }));
       if (proposal.rejected) {
         readBox.appendChild(el("div", { cls: "warn", text: "You rejected this before." }));
       }
@@ -1628,6 +2168,7 @@
           "suggestion",
           () => {
             clearDraft(draftKey);
+            clearDraft(labelDraftKey(draftKey));
             draw();
           }
         );
@@ -1661,37 +2202,58 @@
       } else {
         readBox.appendChild(el("p", { cls: "say", text: proposal.text || "" }));
         if (proposal.topic) readBox.appendChild(el("p", { cls: "muted", text: "Topic: " + proposal.topic }));
-        renderFactsLine(readBox, {
-          scope: proposal.scope,
-          whoPrefix: "can read this if approved",
-          sourceLabel: assistantName(proposal.assistant),
-          sourceDetail: "Suggested by " + assistantName(proposal.assistant) + ".",
-        });
       }
     }
 
     const body = el("div", { cls: "body" + (wide ? " wide" : ""), "data-reading-area": "inbox" }, readBox, editing ? null : drawSaved());
 
-    let act;
+    let act, approve;
     if (proposal.unreadable) {
       act = el("div", { cls: "act" },
         actionBtn("Discard", "", () => decideInbox(proposal, "discard"), "no", { "data-focus": "primary" })
       );
     } else if (editing) {
       act = el("div", { cls: "act" },
-        actionBtn("Approve this version", SAVE_KEYS, saveEditor, "go"),
-        actionBtn("Cancel", "Esc", () => leaveEditAndRun(() => { editing = false; draw("edit"); }))
+        approve = actionBtn("Approve this version", SAVE_KEYS, saveEditor, "go"),
+        actionBtn("Cancel", "Esc", () => leaveEditAndRun(() => { editing = false; draw("edit"); }), "", { disabled: false })
       );
     } else {
       act = el("div", { cls: "act" },
-        actionBtn("Approve", "A", () => decideInbox(proposal, "approve"), "go", { "data-focus": "primary" }),
-        actionBtn("Edit", "E", () => { editing = true; shownFact = ""; draw(); }, "", { "data-focus": "edit" }),
-        actionBtn("Reject", "R", () => decideInbox(proposal, "reject"), "no"),
+        approve = actionBtn("Approve", "approve", () => decideInbox(proposal, "approve"), "go", { "data-focus": "primary" }),
+        actionBtn("Edit", "edit", () => { editing = true; shownFact = ""; draw(); }, "", { "data-focus": "edit" }),
+        actionBtn("Reject", "reject", () => decideInbox(proposal, "reject"), "no"),
         el("div", { cls: "sp" }),
-        actionBtn("Later", "L", () => decideInbox(proposal, "later"))
+        actionBtn("Later", "later", () => decideInbox(proposal, "later"))
       );
     }
 
+    if (approve) {
+      const facts = el("div");
+      const who = el("p", { cls: "muted", id: "inbox-label-who" });
+      const update = scopes => {
+        facts.replaceChildren();
+        if (!editing && scopes.length) renderFactsLine(facts, {
+          scopes,
+          whoPrefix: "can read this if approved",
+          sourceLabel: assistantName(proposal.assistant),
+          sourceDetail: "Suggested by " + assistantName(proposal.assistant) + ".",
+        });
+        who.textContent = !scopes.length ? scopeRequired : editing || scopes.length > 1
+          ? saveReaders(readersForScopes(scopes)) + (scopes.length > 1 ? " Your other computers follow their own access settings." : "") : "";
+        who.hidden = !who.textContent;
+        if (who.isConnected) announceToReader(who.textContent);
+      };
+      const labels = composeLabels("inbox:" + proposal.id, proposal.scope, approve, update);
+      approve.setAttribute("aria-describedby", who.id);
+      readBox.append(facts, labels.panel, who);
+      update(labels.selectedScopes());
+    }
+
+    if (!editing) {
+      readBox.tabIndex = 0;
+      readBox.setAttribute("aria-label", "Current suggestion");
+      rowActions(readBox, () => proposalActions(proposal, inboxAt).filter(action => action?.[0] !== "Open"));
+    }
     return [top, body, act];
   }
 
@@ -1770,10 +2332,18 @@
       });
     }
 
+    let previousScope = scopeSel.value;
     scopeSel.addEventListener("change", () => {
       addScopeValue = scopeSel.value;
-      syncHelp();
-      projInput.hidden = scopeSel.value !== "new";
+      const previous = labels.scopes.boxes.get(previousScope);
+      if (previous) previous.input.checked = false;
+      labels.scopes.boxes.get(scopeSel.value).input.checked = true;
+      previousScope = scopeSel.value;
+      if (chosenLabels("add")) labels.changed();
+      else {
+        updateAvailability(save);
+        syncHelp();
+      }
       if (ta.value || label.value || getDraft("add")) syncAddDraft();
       if (scopeSel.value === "new") projInput.focus();
     });
@@ -1815,17 +2385,23 @@
 
     // Help is for an empty page. It goes when the writing starts.
     function syncHelp() {
-      const scope = scopeSel.value;
+      const scopes = labels.selectedScopes();
+      if (!scopes.includes(scopeSel.value)) scopeSel.value = scopes[0] || "";
+      previousScope = scopeSel.value;
+      also.textContent = scopes.filter(s => s !== scopeSel.value).map(s => "+ " + (s === "new" ? "New work project" : recordScope(s))).join(" ");
       const project = "work/" + projectSlug(projInput.value);
-      const readers = scope !== "new" ? readersForScope(scope) : readersForScope(project) || readersForScope("work/*");
-      ta.placeholder = addExample(scope);
+      projInput.hidden = !scopes.includes("new");
+      const readers = readersForScopes(scopes,
+        s => s === "new" ? readersForScope(project) || readersForScope("work/*") : readersForScope(s));
+      ta.placeholder = addExample(scopeSel.value);
       ta.classList.toggle("short", !ta.value);
       help.hidden = Boolean(ta.value);
       const banner = document.querySelector("[data-testid=draft-banner]");
       if (banner && ta.isConnected) banner.hidden = !ta.value.trim();
-      who.textContent = !readers ? UNCHECKED + "." : (readers.length ? formatReaders(readers) : "Only you") + " can read this once it is saved.";
+      who.textContent = scopes.length ? saveReaders(readers) : scopeRequired;
+      if (scopes.length > 1) who.textContent += " Your other computers follow their own access settings.";
     }
-    syncHelp();
+    who.addEventListener("readers", syncHelp);
 
     const focusSwitch = stayOnSwitch;
     stayOnSwitch = false;
@@ -1834,6 +2410,11 @@
       ta.focus();
       ta.setSelectionRange(ta.value.length, ta.value.length);
     }, 0);
+
+    const also = el("span", { id: "add-also" });
+    const save = actionBtn("Save", SAVE_KEYS, saveNewMemory, "go", { "aria-describedby": who.id });
+    const labels = composeLabels("add", scopeSel.value, save, syncHelp, ["new"]);
+    syncHelp();
 
     const top = el("div", { cls: "top" },
       el("button", {
@@ -1844,8 +2425,8 @@
       el("span", { cls: "g", text: addPasteMode ? "New memories" : "New memory" }),
       el("div", { cls: "sp" }),
       wideToggleBtn(),
-      actionBtn("Cancel", "", () => leaveEditAndRun(() => { adding = false; draw("add-btn"); })),
-      actionBtn("Save", SAVE_KEYS, saveNewMemory, "go")
+      actionBtn("Cancel", "", () => leaveEditAndRun(() => { adding = false; draw("add-btn"); }), "", { disabled: false }),
+      save
     );
 
     const readBox = el("div", { cls: "read" });
@@ -1857,6 +2438,7 @@
           type: "button",
           on: () => {
             clearDraft("add");
+            clearDraft(labelDraftKey("add"));
             addProjectValue = "";
             draw();
           },
@@ -1866,13 +2448,14 @@
     readBox.appendChild(el("div", { cls: "compose-bar" },
       el("label", { for: "add-scope", text: "Where it belongs" }),
       scopeSel,
+      also,
       projInput,
       who,
       el("div", { cls: "sp" }),
       modes
     ));
     readBox.append(ta, topicField(label));
-    readBox.appendChild(help);
+    readBox.append(help, labels.panel);
 
     return [top, el("div", { cls: "body" + (wide ? " wide" : ""), "data-reading-area": "add" }, readBox)];
   }
@@ -1938,6 +2521,17 @@
     return nodes;
   }
 
+  /** Save the chosen version. Asks first when it changes who can read the memory. */
+  async function settle(memory, text, scopes, tips, topic) {
+    const send = confirmation => recordApi().record_settle(memory, text, scopes.length > 1 ? scopes : scopes[0], tips, true, topic, confirmation);
+    let res = await send(null);
+    while (res.status === "confirmation_required") {
+      if (!await recordConfirm("Keep this version?", accessWords(res, false) || "It is in " + scopes.map(recordScope).join(" + ") + ".", "Keep it")) return null;
+      res = await send(res.confirmation);
+    }
+    return res;
+  }
+
   function renderDisputedSection(container, memory) {
     const cached = choicesFor(memory);
     if (!cached) {
@@ -1950,8 +2544,9 @@
     }
 
     const choices = cached.choices || [];
-    const multiScope = new Set(choices.map(c => c.scope)).size > 1;
-    const spoken = c => c.text + (c.topic ? ", " + c.topic : "") + (multiScope ? ", " + recordScope(c.scope) : "");
+    const inScopes = c => scopesOf(c).map(recordScope).join(" + ");
+    const multiScope = new Set(choices.map(inScopes)).size > 1;
+    const spoken = c => c.text + (c.topic ? ", " + c.topic : "") + (multiScope ? ", " + inScopes(c) : "");
     const grid = el("div", { cls: "choices-grid" });
     choices.forEach((choice, idx) => {
       const otherTexts = choices
@@ -1965,7 +2560,7 @@
           choices.some(c => c.topic) ? el("div", { cls: "muted", text: choice.topic ? "Topic: " + choice.topic : "No topic" }) : null,
           el("div", {
             cls: "choice-meta",
-            text: (multiScope ? recordScope(choice.scope) + " · " : "") + recordDate(choice.date),
+            text: (multiScope ? inScopes(choice) + " · " : "") + recordDate(choice.date),
           })
         ),
         el("div", { cls: "btn-row" },
@@ -1990,7 +2585,8 @@
                 "aria-label": "Keep this: " + spoken(choice),
                 on: async () => {
                   if (!await mayKeep(choice.text, choice.topic)) return;
-                  const res = await recordApi().record_settle(memory.memory, choice.text, choice.scope, cached.tips, true, choice.topic || "");
+                  const res = await settle(memory.memory, choice.text, scopesOf(choice), cached.tips, choice.topic || "");
+                  if (!res) return;
                   if (res.status === "ok") {
                     choicesCache.clear();
                     clearSettleDrafts(memory.memory);
@@ -2005,7 +2601,7 @@
             type: "button",
             "aria-label": "Edit: " + spoken(choice),
             on: () => {
-              settlingCustom = { memory: memory.memory, scope: choice.scope, tips: cached.tips, start: choice.text, topic: choice.topic };
+              settlingCustom = { memory: memory.memory, scope: choice.scope, scopes: scopesOf(choice), tips: cached.tips, start: choice.text, topic: choice.topic };
               editing = true;
               draw();
             },
@@ -2016,13 +2612,13 @@
     });
     container.appendChild(grid);
 
-    const fallbackScope = (choices.find(c => c.text != null) || choices[0] || {}).scope || memory.scope;
+    const fallback = choices.find(c => c.text != null) || choices[0] || memory;
     const extraBtns = [
       el("button", {
         cls: "btn",
         type: "button",
         on: () => {
-          settlingCustom = { memory: memory.memory, scope: fallbackScope, tips: cached.tips, start: "" };
+          settlingCustom = { memory: memory.memory, scope: fallback.scope || memory.scope, scopes: scopesOf(fallback), tips: cached.tips, start: "" };
           editing = true;
           draw();
         },
@@ -2047,6 +2643,12 @@
     container.appendChild(el("div", { cls: "btn-row" }, ...extraBtns));
   }
 
+  function editMemory() {
+    editing = true;
+    shownFact = "";
+    draw();
+  }
+
   function drawOpenMemory() {
     const list = records.memories || [];
     const idx = list.findIndex(m => m.memory === openMemory.memory);
@@ -2057,12 +2659,13 @@
 
     const topRight = editing
       ? [
-          actionBtn("Cancel", "", () => leaveEditAndRun(() => { editing = false; settlingCustom = null; draw("edit"); })),
+          actionBtn("Cancel", "", () => leaveEditAndRun(() => { editing = false; settlingCustom = null; draw("edit"); }), "", { disabled: false }),
           actionBtn("Save", SAVE_KEYS, saveEditor, "go"),
         ]
       : [
           !m.deleted ? actionBtn(showFileLabel(), "", () => showMemoryFile(m.memory), "", { "data-focus": "show-file" }) : null,
-          m.value !== null ? actionBtn("Edit", "E", () => { editing = true; shownFact = ""; draw(); }, "", { "data-focus": "edit" }) : null,
+          !m.deleted && m.value !== null ? actionBtn("Tags and scopes", "labels", () => editLabels([{ memory: m.memory, expected: m.tips }]), "", { "data-focus": "labels" }) : null,
+          m.value !== null ? actionBtn("Edit", "edit", editMemory, "", { "data-focus": "edit" }) : null,
           m.value !== null ? actionBtn("Delete", "", () => deleteMemory(m), "no") : null,
         ];
 
@@ -2079,7 +2682,7 @@
           if (idx >= 0) listAt = idx;
           draw("list-row");
         }),
-      }, iconSvg("back"), scopeFilter ? recordScope(scopeFilter) : "All memories", el("kbd", { cls: "hide", text: "Esc" })),
+      }, iconSvg("back"), tagFilter ? "#" + tagFilter : scopeFilter ? recordScope(scopeFilter) : "All memories", el("kbd", { cls: "hide", text: "Esc" })),
       idx >= 0 ? el("span", { cls: "g", text: (idx + 1) + " of " + Math.max(totalMemories, list.length) }) : null,
       el("div", { cls: "sp" }),
       wideToggleBtn(),
@@ -2102,6 +2705,29 @@
         pressed.disabled = false;
         if (res.status === "ok") await refreshOverview(true);
       } }, "Put it back")));
+    }
+
+    if (!editing && m.source) {
+      readBox.appendChild(el("p", { cls: "muted", text: "From: " + m.source.note }));
+      if (m.source_status === "changed") {
+        readBox.appendChild(el("div", { cls: "warn", text: "Its note changed. Check it again." }));
+      } else if (m.source_status === "missing") {
+        readBox.appendChild(el("div", { cls: "warn", text: "The original is no longer there." }));
+      }
+      readBox.appendChild(el("div", { cls: "btn-row" },
+        actionBtn("Open note", "", () => goView("note", "", null, m.source.note)),
+        m.source_status === "changed" ? actionBtn("Still right", "", async (event) => {
+          event.currentTarget.disabled = true;
+          const result = await recordApi().record_confirm_source(m.memory, m.tips, m.source_revision)
+            .catch(() => ({ message: "AIKB could not save this. Try again." }));
+          if (result.status === "ok") {
+            historyCache.delete(m.memory);
+            showToast("Saved.", "ok", result.changes[0].revision);
+          } else {
+            showToast(result.message, "err");
+          }
+          await refreshOverview(true);
+        }, "go") : null));
     }
 
     if (editing) {
@@ -2151,9 +2777,10 @@
       if (isSettle) {
         // The words of the other versions stay in sight, to copy from.
         const all = (versions && versions.choices) || [];
-        const others = all.filter(c => !(settlingCustom.start && c.text === start && c.scope === settlingCustom.scope && c.topic === settlingCustom.topic));
-        const manyScopes = new Set(all.map(c => c.scope)).size > 1;
-        if (manyScopes) readBox.appendChild(el("p", { cls: "muted", text: "Saves in " + recordScope(settlingCustom.scope) + "." }));
+        const others = all.filter(c => !(settlingCustom.start && c.text === start && String(scopesOf(c)) === String(scopesOf(settlingCustom)) && c.topic === settlingCustom.topic));
+        const inScopes = c => scopesOf(c).map(recordScope).join(" + ");
+        const manyScopes = new Set(all.map(inScopes)).size > 1;
+        if (manyScopes) readBox.appendChild(el("p", { cls: "muted", text: "Saves in " + inScopes(settlingCustom) + "." }));
         if (others.length) {
           readBox.appendChild(el("div", { cls: "other-versions" },
             el("p", { cls: "muted", text: (others.length === all.length ? "The versions that disagree" : others.length > 1 ? "The other versions" : "The other version") +
@@ -2161,7 +2788,7 @@
             ...others.map(c => el("div", { cls: "choice-card choice-text" },
               c.text == null ? el("span", { cls: "g", text: "Deleted" }) : c.text,
               all.some(o => o.topic) ? el("small", { cls: "g", text: c.topic ? "Topic: " + c.topic : "No topic" }) : null,
-              manyScopes ? el("small", { cls: "g", text: recordScope(c.scope) }) : null))));
+              manyScopes ? el("small", { cls: "g", text: inScopes(c) }) : null))));
         }
       }
       setTimeout(() => {
@@ -2174,7 +2801,7 @@
       }
       renderDisputedSection(readBox, m);
       renderFactsLine(readBox, {
-        scope: m.scope,
+        scopes: scopesOf(m),
         whoPrefix: "can read this",
         sourceLabel: recordDate(m.date) + " · Needs review",
         sourceDetail: "Last updated " + recordDate(m.date) + ".",
@@ -2183,9 +2810,10 @@
     } else {
       readBox.appendChild(el("p", { cls: "say", text: m.text ?? "Memory needs review" }));
       if (m.topic) readBox.appendChild(el("p", { cls: "muted", text: "Topic: " + m.topic }));
+      if ((m.tags || []).length) readBox.appendChild(el("div", { cls: "tag-row" }, ...tagChips(m.tags)));
       const statusSuffix = m.deleted ? " · Deleted" : (m.value === null ? " · Needs review" : "");
       renderFactsLine(readBox, {
-        scope: m.scope,
+        scopes: scopesOf(m),
         whoPrefix: "can read this",
         sourceLabel: recordDate(m.date) + statusSuffix,
         sourceDetail: "Recorded " + recordDate(m.date) + (m.deleted ? " (deleted)." : "."),
@@ -2196,6 +2824,317 @@
     return [top, el("div", { cls: "body" + (wide ? " wide" : ""), "data-reading-area": "memory" }, readBox)];
   }
 
+  // --------------------------------------------------------------------------
+  // Tags and scopes: one editor for one memory or many, and the owner's own scopes
+  // --------------------------------------------------------------------------
+
+  const MENU_TAGS = 12;
+  const sameTag = (a, b) => (a || "").normalize("NFC").toLowerCase() === (b || "").normalize("NFC").toLowerCase();
+
+  /** Who starts or stops being able to read, in words. Empty when nobody does. */
+  function accessWords(preview, many) {
+    const lines = [];
+    for (const [id, { gains, losses }] of Object.entries(preview.assistants || {})) {
+      if (gains) lines.push(assistantName(id) + " will be able to read " + (many ? gains + " of these." : "this."));
+      if (losses) lines.push(assistantName(id) + " will no longer be able to read " + (many ? losses + " of these." : "this."));
+    }
+    return lines.join("\n");
+  }
+
+  /** A question with one text box. Resolves to the text, or null. */
+  async function askText(title, text, label, value, button) {
+    const input = el("input", { cls: "field-input", type: "text", maxlength: "40", autocomplete: "off" });
+    input.value = value || "";
+    const field = el("label", { cls: "dialog-field" }, label, input);
+    const confirm = $("record-dialog-confirm");
+    const check = () => { confirm.disabled = !input.value.trim(); };
+    input.addEventListener("input", check);
+    input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); confirm.click(); } });
+    $("record-dialog-text").after(field);
+    check();
+    try {
+      const answer = recordConfirm(title, text, button);
+      input.focus();
+      input.select();
+      return await answer ? input.value.trim() : null;
+    } finally {
+      field.remove();
+      confirm.disabled = false;
+    }
+  }
+
+  async function changeScope(call, words, focusTarget) {
+    if (busy) return null;
+    startAction();
+    try {
+      const res = await call().catch(() => null);
+      if (res?.status !== "ok") {
+        showToast(res?.message || "AIKB could not save this. Try again.", "warn");
+        return null;
+      }
+      showToast(words, "ok");
+      await refreshOverview(true, focusTarget);
+      return res;
+    } finally {
+      release();
+    }
+  }
+
+  async function addScope() {
+    if (busy) return;
+    const name = await askText("Add a scope", "A scope decides who can read what is in it. No assistant can read a new scope until you allow it under Assistants.", "Name", "", "Add");
+    if (name) await changeScope(() => recordApi().scope_add(name), name + " added.", "scope-add");
+  }
+
+  async function renameScope(scope) {
+    if (busy) return;
+    const name = await askText("Rename " + recordScope(scope), "Only the name you see changes. Its memories and who can read them stay the same.", "Name", recordScope(scope).split(" / ").pop(), "Rename");
+    if (name) await changeScope(() => recordApi().scope_rename(scope, name), "Renamed to " + name + ".", "scope-rename");
+  }
+
+  async function removeScope(scope) {
+    const name = recordScope(scope);
+    if (await changeScope(() => recordApi().scope_remove(scope), name + " removed.") && scopeFilter === scope) goView("mem", "");
+  }
+
+  function scopeActions(scope) {
+    return [
+      ["Rename…", () => renameScope(scope)],
+      (records.own_scopes || []).includes(scope) && ["Remove", () => removeScope(scope)],
+    ];
+  }
+
+  /** Boxes that are on, off or on for some, starting from how many of the memories have each. */
+  function labelBoxes(total) {
+    const boxes = new Map();
+    const box = el("div", { cls: "label-boxes" });
+    function add(key, words, count, dot, changed) {
+      const input = el("input", { type: "checkbox", value: key, checked: count === total });
+      input.indeterminate = count > 0 && count < total;
+      input.addEventListener("change", changed);
+      boxes.set(key, { input, count });
+      box.appendChild(el("label", { cls: "label-box" }, input, dot ? el("span", { cls: scopeDotClass(dot), "aria-hidden": "true" }) : null,
+        words, input.indeterminate ? el("small", { text: count + " of " + total }) : null));
+      return input;
+    }
+    const picked = () => {
+      const on = [], off = [];
+      for (const [key, { input, count }] of boxes) {
+        if (input.indeterminate) continue;
+        if (input.checked && count < total) on.push(key);
+        if (!input.checked && count) off.push(key);
+      }
+      return [on, off];
+    };
+    return { box, boxes, add, picked };
+  }
+
+  function labelEditor(total, tagCounts, scopeCounts, changed, confirm, heading, extraScopes = []) {
+    const tags = labelBoxes(total), scopes = labelBoxes(total);
+    const tagInput = el("input", { cls: "field-input", type: "text", maxlength: "40", autocomplete: "off", list: "tag-list", placeholder: "Add a tag", "aria-label": "Add a tag" });
+    const typedTag = () => {
+      const label = tagInput.value.trim();
+      return [...tags.boxes.keys()].find(key => sameTag(key, label)) || label;
+    };
+    tagInput.addEventListener("keydown", e => {
+      if (e.isComposing || e.ctrlKey || e.metaKey || (e.key !== "Enter" && e.key !== ",")) return;
+      e.preventDefault();
+      const label = typedTag();
+      if (!label) {
+        if (e.key === "Enter" && !confirm.disabled) confirm.click();
+        return;
+      }
+      tagInput.value = "";
+      const input = tags.boxes.get(label)?.input || tags.add(label, label, 0, null, () => changed());
+      input.indeterminate = false;
+      input.checked = true;
+      changed();
+    });
+    tagInput.addEventListener("input", () => changed(true));
+    for (const { tag, count } of tagCounts) tags.add(tag, tag, count, null, () => changed());
+    for (const scope of new Set([...allKnownScopes(), ...Object.keys(scopeCounts), ...extraScopes])) {
+      scopes.add(scope, scope === "new" ? "New work project" : recordScope(scope), scopeCounts[scope] || 0,
+        scope === "new" ? null : scope, () => changed());
+    }
+
+    const form = el("div", { cls: "label-editor" }, heading,
+      el("h3", { text: "Tags" }), el("p", { cls: "muted", text: "For finding things again. Assistants don’t see them." }), tags.box, tagInput,
+      el("datalist", { id: "tag-list" }, ...(records.tags || []).map(t => el("option", { value: t.tag }))),
+      el("h3", { text: "Scopes" }), el("p", { cls: "muted", text: "They decide which assistants can read " + (total > 1 ? "these." : "this.") }), scopes.box);
+    return { form, tags, scopes, tagInput, typedTag };
+  }
+
+  const labelDraftKey = key => "labels:" + key;
+
+  /** What was chosen for a memory not saved yet. A scope removed since then no longer counts. */
+  function chosenLabels(key) {
+    const draft = getDraft(labelDraftKey(key));
+    if (!draft) return null;
+    const known = allKnownScopes();
+    return { ...draft, scopes: draft.scopes.filter(scope => scope === "new" || known.includes(scope)) };
+  }
+
+  function startAdding() {
+    adding = true;
+    if (!getDraft("add")) clearDraft(labelDraftKey("add"));  // nothing was written, so its scopes and tags go too
+  }
+
+  /** Whether the person changed this suggestion without approving it yet. */
+  function changedProposal(proposal) {
+    const labels = chosenLabels("inbox:" + proposal.id);
+    return Boolean(getDraft("inbox:" + proposal.id) || (labels &&
+      (labels.scopes.length !== 1 || labels.scopes[0] !== proposal.scope || tagsForSave(labels).length)));
+  }
+
+  const scopeRequired = "Choose at least one scope.";
+
+  function composeLabels(key, defaultScope, save, update, extraScopes = []) {
+    const draft = chosenLabels(key);
+    const tags = draft?.tags || [];
+    const tagCounts = [...new Set([...tags, ...(records.tags || []).map(({ tag }) => tag)
+      .filter(tag => !tags.some(kept => sameTag(kept, tag)))])].map(tag => ({ tag, count: Number(tags.includes(tag)) }));
+    const counts = Object.fromEntries((draft?.scopes || [defaultScope]).map(scope => [scope, 1]));
+    const picked = boxes => [...boxes].filter(([, { input }]) => input.checked).map(([key]) => key);
+    const selectedScopes = () => picked(editor.scopes.boxes);
+    const changed = () => {
+      setDraft(labelDraftKey(key), {
+        scopes: selectedScopes(), tags: picked(editor.tags.boxes), typed: editor.tagInput.value, open: !editor.form.hidden,
+      });
+      updateAvailability(save);
+      summarize();
+      update(selectedScopes());
+    };
+    const now = el("span", { cls: "muted", id: "compose-labels-now" });
+    const summarize = () => {
+      const scopes = selectedScopes(), tags = tagsForSave({ tags: picked(editor.tags.boxes), typed: editor.tagInput.value });
+      now.textContent = scopes.length > 1 || tags.length
+        ? [scopes.map(scope => scope === "new" ? "New work project" : recordScope(scope)).join(" + "), ...tags].filter(Boolean).join(" · ") : "";
+    };
+    const editor = labelEditor(1, tagCounts, counts, changed, save, null, extraScopes);
+    editor.tagInput.value = draft?.typed || "";
+    editor.form.id = "compose-labels";
+    editor.form.hidden = !draft?.open;
+    const toggle = actionBtn("Tags and more scopes", "", () => {
+      editor.form.hidden = !editor.form.hidden;
+      toggle.setAttribute("aria-expanded", String(!editor.form.hidden));
+      changed();
+    }, "sm", { "aria-controls": editor.form.id, "aria-expanded": String(!editor.form.hidden), "data-focus": "compose-labels-toggle" });
+    whenFree(save, () => selectedScopes().length > 0);
+    summarize();
+    return { ...editor, selectedScopes, changed, panel: el("div", {}, el("div", { cls: "label-toggle" }, toggle, now), editor.form) };
+  }
+
+  function tagsForSave(labels) {
+    const tags = labels.tags.slice();
+    const typed = labels.typed.trim();
+    if (typed && !tags.some(tag => sameTag(tag, typed))) tags.push(typed);
+    return tags;
+  }
+
+  function saveReaders(readers) {
+    return !readers ? UNCHECKED + "." : (readers.length ? formatReaders(readers) : "Only you") + " can read this once it is saved.";
+  }
+
+  async function editLabels(rows) {
+    if (busy || !rows.length) return;
+    startAction();
+    const many = rows.length > 1;
+    const back = memorySelected ? "mem-select" : "list-row";
+    const api = recordApi();
+    let form = null;
+    const confirm = $("record-dialog-confirm");
+    try {
+      const start = await api.record_edit_labels(rows, {}).catch(() => null);
+      if (start?.status !== "ok") throw new Error(start?.message);
+      const counts = {};
+      for (const { before } of Object.values(start.changes)) for (const s of before) counts[s] = (counts[s] || 0) + 1;
+      const description = $("record-dialog-text");
+      let ask = 0, preview = null;
+
+      const changes = () => {
+        const [tags_add, tags_remove] = tags.picked();
+        const [scopes_add, scopes_remove] = scopes.picked();
+        const typed = typedTag();
+        if (typed) {
+          const known = tags.boxes.has(typed) ? typed : null;
+          if (tags_remove.includes(known)) tags_remove.splice(tags_remove.indexOf(known), 1);
+          if (!tags_add.some(tag => sameTag(tag, typed)) && !(known && tags.boxes.get(known).count === rows.length)) tags_add.push(known || typed);
+        }
+        return { tags_add, tags_remove, scopes_add, scopes_remove };
+      };
+      async function look(typing) {
+        const now = changes();
+        const mine = ++ask;
+        confirm.disabled = true;
+        preview = null;
+        if (!Object.values(now).some(list => list.length)) {
+          description.textContent = "";
+          return;
+        }
+        if (typing) await new Promise(done => setTimeout(done, 200));
+        if (mine !== ask) return;
+        const res = await api.record_edit_labels(rows, now).catch(() => null);
+        if (mine !== ask) return;
+        preview = res?.status === "ok" ? res : null;
+        confirm.disabled = !preview;
+        const who = preview && accessWords(preview, many);
+        description.textContent = !preview ? res?.message || "AIKB could not check this. Try again."
+          : who ? who + "\nYour other computers follow their own access settings." : preview.moved ? "Who can read " + (many ? "these" : "this") + " stays the same." : "";
+      }
+
+      const one = !many && [openMemory, ...(records.memories || [])].find(m => m?.memory === rows[0].memory);
+      const editor = labelEditor(rows.length, start.tags, counts, look, confirm,
+        one ? el("p", { cls: "label-of", text: one.text || "" }) : null);
+      const { tags, scopes, tagInput, typedTag } = editor;
+      form = editor.form;
+      description.before(form);
+      let title = many ? "Tags and scopes for " + rows.length + " memories" : "Tags and scopes";
+      while (true) {
+        const answer = recordConfirm(title, preview ? description.textContent : "", "Save");
+        if (!preview) look();
+        tagInput.focus();
+        const agreed = await answer;
+        ask++;  // a look that is still on its way must not touch the next question
+        if (!agreed) return;
+        const wanted = changes();
+        const result = await api.record_edit_labels(rows, wanted, preview?.confirmation, true).catch(() => null);
+        if (result?.status === "confirmation_required") {
+          preview = result;
+          title = "Who can read this has changed. Check again.";
+          description.textContent = accessWords(result, many);
+          confirm.disabled = false;
+          continue;
+        }
+        if (result?.status !== "ok") {  // what was chosen stays, to change it and try again
+          preview = null;
+          title = result?.message || "AIKB could not save this. Try again.";
+          continue;
+        }
+        memorySelected = null;
+        historyCache.clear();
+        choicesCache.clear();
+        showToast((many ? result.count + " changed." : result.count ? "Saved." : "Nothing to change.") +
+          (result.skipped ? " " + result.skipped + " skipped: the same text is already there, or you rejected it there." : ""),
+          result.skipped ? "warn" : "ok", result.revision, null, "labels");
+        form.remove();
+        await refreshOverview(Boolean(openMemory), openMemory ? "labels" : back);
+        return;
+      }
+    } catch (error) {
+      showToast(error.message || "Could not change these memories.", "warn");
+    } finally {
+      form?.remove();
+      confirm.disabled = false;
+      release();
+      if (openMemory && document.activeElement === document.body) draw("labels");
+    }
+  }
+
+  function tagChips(tags) {
+    return (tags || []).map(tag => el("button", { cls: "tag-chip", type: "button", title: "Show everything tagged " + tag,
+      on: () => goView("mem", "", null, null, tag) }, "#" + tag));
+  }
+
   function closeMemorySelection() {
     memorySelected = null;
     draw("mem-select");
@@ -2204,38 +3143,16 @@
   async function selectMatchingMemories() {
     const key = memoryKey();
     const state = memorySelected;
-    const result = await recordApi().record_select_memories(searchQuery, scopeFilter, showDeleted).catch(() => null);
+    const result = await recordApi().record_select_memories(searchQuery, scopeFilter, showDeleted, tagFilter).catch(() => null);
     if (key !== memoryKey() || state !== memorySelected) return null;
     if (result?.status === "ok") return result.rows.map(row => [row.memory, row]);
     showToast(result?.message || "Could not select these memories.", "warn");
     return null;
   }
 
-  async function moveDestination(rows) {
-    const scopes = Object.keys(records.readers || {}).filter(scope => scope !== "work/*");
-    if (!scopes.length) return null;
-    const select = el("select", { cls: "field-select" },
-      ...scopes.map(scope => el("option", { value: scope, text: recordScope(scope) })));
-    if (scopeFilter && select.value === scopeFilter && scopes.length > 1) select.selectedIndex = 1;
-    const label = el("label", { cls: "msg-sort" }, "New scope", select);
-    const description = $("record-dialog-text");
-    const explain = () => {
-      const names = records.readers[select.value].map(assistantName);
-      return recordScope(select.value) + ". " + (names.length ? "Can read: " + names.join(", ") + "." : "No assistants can read this scope.");
-    };
-    select.addEventListener("change", () => { description.textContent = explain(); });
-    description.before(label);
-    try {
-      return await recordConfirm("Move " + rows.length + (rows.length === 1 ? " memory?" : " memories?"),
-        explain(), "Move") ? select.value : null;
-    } finally {
-      label.remove();
-    }
-  }
-
   async function undoMemoryGroup(revisions) {
     while (busy) await new Promise(done => setTimeout(done, 50));  // Undo is offered while the list still refreshes
-    busy = true;
+    startAction();
     let count = 0;
     try {
       for (const revision of revisions) {
@@ -2248,37 +3165,28 @@
       showToast(count + " put back." + (skipped ? " " + skipped + " skipped." : ""), skipped ? "warn" : "ok", null);
       await refreshOverview(false);
     } finally {
-      busy = false;
+      release();
     }
   }
 
-  async function changeMemories(action, rows) {
+  async function removeMemories(rows) {
     if (busy || !rows.length) return;
-    busy = true;
+    startAction();
     try {
-      const api = recordApi();
-      let result;
-      if (action === "Move") {
-        const scope = await moveDestination(rows);
-        if (!scope) return;
-        result = await api.record_move_many(rows, scope);
-      } else {
-        if (!await recordConfirm("Remove " + rows.length + (rows.length === 1 ? " memory?" : " memories?"),
-          "Older versions stay in the history.", "Remove")) return;
-        result = await api.record_delete_many(rows);
-      }
+      if (!await recordConfirm("Remove " + rows.length + (rows.length === 1 ? " memory?" : " memories?"),
+        "Older versions stay in the history.", "Remove")) return;
+      const result = await recordApi().record_delete_many(rows);
       if (result.status !== "ok") throw new Error(result.message);
       memorySelected = null;
       historyCache.clear();
       choicesCache.clear();
-      showToast(result.count + (action === "Move" ? " moved." : " removed.") +
-        (result.skipped ? " " + result.skipped + " skipped." : ""), "ok", null,
+      showToast(result.count + " removed." + (result.skipped ? " " + result.skipped + " skipped." : ""), "ok", null,
         result.count ? { label: "Undo", onClick: () => undoMemoryGroup(result.revisions) } : null);
       await refreshOverview(false, "mem-select");
     } catch (error) {
       showToast(error.message || "Could not change these memories.", "warn");
     } finally {
-      busy = false;
+      release();
     }
   }
 
@@ -2293,6 +3201,7 @@
     searchInput.value = searchQuery;
     searchInput.addEventListener("input", () => {
       searchQuery = searchInput.value;
+      rememberLocation(true);
       if (memorySelected) {
         memorySelected = null;
         document.querySelector(".mem-selection")?.remove();
@@ -2300,7 +3209,7 @@
       }
       listAt = 0;
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => loadMemories(false), 180);
+      searchTimer = setTimeout(() => { searchEntry = false; loadMemories(false); }, 180);
     });
 
     const deletedToggle = el("button", {
@@ -2316,7 +3225,10 @@
     }, showDeleted ? "Showing deleted" : "Show deleted");
 
     const top = el("div", { cls: "top" },
-      el("h1", { text: scopeFilter ? recordScope(scopeFilter) : "Memories" }),
+      el("h1", { text: tagFilter ? "#" + tagFilter : scopeFilter ? recordScope(scopeFilter) : "Memories" }),
+      scopeFilter ? whenFree(el("button", { cls: "ic", type: "button", title: "Rename this scope", "aria-label": "Rename this scope", "data-focus": "scope-rename", on: () => renameScope(scopeFilter) }, "Rename")) : null,
+      !searchQuery && !showDeleted && memoryListKey === memoryKey() && !(records.memories || []).length && (records.own_scopes || []).includes(scopeFilter)
+        ? whenFree(el("button", { cls: "ic", type: "button", title: "Remove this empty scope", "data-focus": "scope-remove", on: () => removeScope(scopeFilter) }, "Remove")) : null,
       searchInput,
       el("div", { cls: "sp" }),
       sortControl("mem", () => {
@@ -2338,7 +3250,7 @@
         type: "button",
         "data-focus": "add-btn",
         on: () => {
-          adding = true;
+          startAdding();
           addScopeValue = scopeFilter || "personal";
           draw();
         },
@@ -2351,7 +3263,7 @@
       }, iconSvg("refresh"))
     );
 
-    const body = el("div", { cls: "body" });
+    const body = el("div", { cls: "body" }, restartBox());
 
     const cloud = STATE && STATE.cloud_sync;
     if (cloud && cloud.detected) {
@@ -2402,7 +3314,7 @@
       }
     }
 
-    const plain = !searchQuery && !scopeFilter && !showDeleted;
+    const plain = !searchQuery && !scopeFilter && !tagFilter && !showDeleted;
     const changedFiles = plain ? outsideCard(outside.files, outside.more) : null;
     if (changedFiles) body.appendChild(changedFiles);
     const note = plain ? searchNote() : null;
@@ -2410,10 +3322,10 @@
     const steps = plain ? firstSteps() || updateQuestion() : null;
     if (steps) body.appendChild(steps);
 
-    const memories = records.memories || [];
+    const memories = memoryListKey === memoryKey() ? records.memories || [] : [];
     const selection = memorySelected && selectionControls(memorySelected,
       memories.map(m => [m.memory, { memory: m.memory, expected: m.tips }]),
-      [["Remove", rows => changeMemories("Remove", rows)], ["Move to…", rows => changeMemories("Move", rows)]],
+      [["Remove", removeMemories], ["Tags and scopes…", editLabels]],
       closeMemorySelection, selectMatchingMemories, "mem");
     if (selection) body.appendChild(selection.bar);
     if (plain && !memories.length && noteList.total) body.appendChild(notesAreHere());
@@ -2422,39 +3334,54 @@
         const statusPill = m.deleted
           ? el("span", { cls: "pill", text: "Deleted" })
           : (m.value === null ? el("span", { cls: "pill warn", text: "Needs review" }) : null);
+        const sourcePill = m.source_status === "changed"
+          ? el("span", { cls: "pill warn", text: "Its note changed. Check it again." })
+          : m.source_status === "missing" ? el("span", { cls: "pill", text: "The original is no longer there." }) : null;
+        const open = (edit = false) => {
+          openMemory = m;
+          listAt = i;
+          editing = false;
+          shownFact = "";
+          if (edit) editMemory();
+          else draw("primary");
+        };
         const row = el(selection ? "div" : "button", {
           cls: "row" + (selection ? " row-static" : i === listAt ? " on" : ""),
           type: selection ? null : "button",
-          on: selection ? null : () => {
-            openMemory = m;
-            listAt = i;
-            editing = false;
-            shownFact = "";
-            draw("primary");
-          },
+          on: selection ? null : () => open(),
         },
           el("span", { cls: "row-text", text: m.topic ? m.topic + " · " + (m.text ?? "Memory needs review") : m.text ?? "Memory needs review" }),
-          statusPill,
-          el("span", { cls: scopeDotClass(m.scope), "aria-hidden": "true" }),
-          el("small", { cls: "hide", text: recordScope(m.scope) }),
+          statusPill, sourcePill,
+          ...(m.tags || []).slice(0, 2).map(tag => el("span", { cls: "row-tag hide", text: "#" + tag })),
+          (m.tags || []).length > 2 ? el("span", { cls: "row-tag hide", text: "+" + (m.tags.length - 2), title: m.tags.slice(2).join(", ") }) : null,
+          ...scopesOf(m).map(s => el("span", { cls: scopeDotClass(s), "aria-hidden": "true" })),
+          el("small", { cls: "hide", text: scopesOf(m).map(recordScope).join(" + ") }),
           el("small", { text: shortDate(m.date), title: recordDate(m.date) })
         );
+        row.dataset.memory = m.memory;
+        row.dataset.at = i;
         if (selection) {
           const input = selection.checkbox(m.memory, m.text || "memory");
           input.classList.add("memory-check");
           row.prepend(input);
         }
-        body.appendChild(row);
+        body.appendChild(rowActions(row, () => [
+          ["Open", () => open()], copyTextAction(m.value ?? m.text),
+          !m.deleted && [showFileLabel(), () => showMemoryFile(m.memory)],
+          m.value !== null && ["Edit", () => open(true)],
+          !m.deleted && m.value !== null && ["Tags and scopes…", () => editLabels([{ memory: m.memory, expected: m.tips }])],
+          m.value !== null && ["Delete", () => deleteMemory(m)],
+        ], selection, m.memory, row.querySelector("input") || row));
       });
     } else if (!unfinished.length && !steps) {
       body.appendChild(el("div", { cls: "empty" },
         el("div", { cls: "empty-inner" },
-          el("p", { text: searchQuery || scopeFilter ? "No memory matches." : "No memories saved yet." }),
+          el("p", { text: searchQuery || scopeFilter || tagFilter ? (searchQuery || !(records.own_scopes || []).includes(scopeFilter) ? "No memory matches." : "Nothing in " + recordScope(scopeFilter) + " yet.") : "No memories saved yet." }),
           el("button", {
             cls: "btn go",
             type: "button",
-            on: () => { adding = true; addScopeValue = scopeFilter || "personal"; draw(); },
-          }, searchQuery || scopeFilter ? "Add a memory" : "Add your first memory")
+            on: () => { startAdding(); addScopeValue = scopeFilter || "personal"; draw(); },
+          }, searchQuery || scopeFilter || tagFilter ? "Add a memory" : "Add your first memory")
         )
       ));
     }
@@ -2504,25 +3431,58 @@
 
   const folderLabel = (name) => name ? recordScope(name) : "In the AIKB folder";
 
+  let noteMode = "todo", noteSelection = null, noteReview = null;
+  const noteEdits = new Map();  // reviews with changes that are not saved yet
+  const notesKey = () => JSON.stringify([noteQuery, noteFolder, sorts.note.value, foldAllNotes, [...foldedNotes], noteMode]);
+  const isFolded = name => foldAllNotes !== foldedNotes.has(name);
+
+  function foldNotes(name, focusTarget) {
+    if (typeof name === "boolean") {
+      foldAllNotes = name;
+      foldedNotes.clear();
+    } else if (!foldedNotes.delete(name)) foldedNotes.add(name);
+    writeWindowPreference("notes-fold", [foldAllNotes, [...foldedNotes]]);
+    const top = mainEl.querySelector(".body").scrollTop;
+    draw(focusTarget);
+    mainEl.querySelector(".body").scrollTop = top;
+    loadNotes(false, focusTarget);
+  }
+
   async function loadNotes(append, focusTarget) {
     const mine = ++noteAsk;
-    const asked = JSON.stringify([noteQuery, noteFolder, sorts.note.value]);
+    const asked = notesKey();
+    noteSelection?.sync?.();
     if (append && noteList.asked !== asked) append = false;  // other words or another folder since the rows on the screen
-    const res = await recordApi().note_list(noteQuery, noteFolder, false, append ? noteList.next : null, sorts.note.value)
+    const res = await recordApi().note_list(noteQuery, noteFolder, false, append ? noteList.next : null, sorts.note.value,
+      foldAllNotes ? { except: [...foldedNotes] } : [...foldedNotes], noteQuery.trim() ? "all" : noteMode)
       .catch(() => ({ status: "error", message: "AIKB could not read your notes. Try again." }));
-    if (mine !== noteAsk) return;
+    if (mine !== noteAsk || asked !== notesKey()) {
+      // The person went on before the first list came. The menu still has to know that there are notes.
+      if (noteList.asked === undefined) {
+        noteList = res.status === "ok" ? { ...noteList, total: res.total, guides: res.guides, message: undefined } : { ...noteList, message: res.message };
+        drawMenuInPlace();
+      }
+      return;
+    }
     if (res.status !== "ok") noteList = { ...noteList, message: res.message };
     else noteList = { ...res, asked, notes: append ? [...noteList.notes, ...res.notes] : res.notes };
     if (!append) { noteAt = 0; noteGuides = null; }
     if (view !== "note" || openNote) return drawMenuInPlace();
-    if (focusTarget) return draw(focusTarget);
+    if (rowMenu) { draw(); return; }
+    if (focusTarget) {
+      const body = mainEl.querySelector(".body");
+      const top = body?.scrollTop || 0;
+      const held = mainEl.contains(document.activeElement) && document.activeElement.dataset.focus === focusTarget;
+      draw(held ? focusTarget : undefined);
+      mainEl.querySelector(".body").scrollTop = top;
+      return;
+    }
     const q = $("note-q");
-    const typing = q && document.activeElement === q ? [q.selectionStart, q.selectionEnd] : null;
+    const typing = q && document.activeElement === q;
     if (document.activeElement && document.activeElement.id === "note-folder") { draw(); if ($("note-folder")) $("note-folder").focus(); return; }
     if (!typing) return drawInPlace();
     draw();
     $("note-q").focus();
-    $("note-q").setSelectionRange(...typing);
   }
 
   async function readNote(row, at) {
@@ -2545,10 +3505,171 @@
     showToast(res.message, res.status === "ok" ? "ok" : "err");
   }
 
-  function noteRow(n, i) {
-    return el("button", { cls: "row" + (i !== undefined && i === noteAt ? " on" : ""), type: "button", on: () => readNote(n, i) },
+  async function noteAction(call, done, refused) {
+    if (busy) return;
+    startAction();
+    try {
+      const res = await call();
+      if (res.status === "ok") return await done(res);
+      if (refused) refused(res);
+      showToast(res.message || "AIKB could not complete that action.", "warn");
+    } catch (_) {
+      showToast("AIKB could not complete that action. Refresh and try again.", "warn");
+    } finally {
+      release();
+    }
+  }
+
+  function turnNotes(paths, folder = null) {
+    return noteAction(() => recordApi().note_memory_queue(paths, folder), async res => {
+      noteSelection = null;
+      if (view === "note") openNote = null;
+      showToast(res.count ? res.count + (res.count === 1 ? " note chosen." : " notes chosen.") :
+        "No additional notes could be chosen.", res.count ? "ok" : "warn");
+      await loadNotes(false);
+    });
+  }
+
+  function keepNoteFolder(name) {
+    return noteAction(() => recordApi().note_keep_documents(name), async () => {
+      noteReview = null;
+      await loadNotes(false);
+    });
+  }
+
+  async function openNoteReview(id) {
+    const navigation = navigationVersion;
+    return noteAction(() => recordApi().note_memory_group(id), res => {
+      if (navigation !== navigationVersion || view !== "note" || openNote) return;
+      const kept = noteEdits.get(id);
+      noteReview = { ...res, rows: (res.rows || []).map((row, i) => {
+        const mine = kept?.rows[i];
+        if (mine?.edited) return { ...row, text: mine.text, topic: mine.topic, checked: mine.checked, edited: true };
+        return { ...row, checked: row.status === "clean" && mine?.checked !== false || row.status === "warn" && Boolean(mine?.checked) };
+      }) };
+      draw("note-review");
+    });
+  }
+
+  async function decideNoteReview(review, action) {
+    return noteAction(() => {
+      const selection = review.rows.flatMap((row, index) => row.checked ? [{
+        index, text: row.text, topic: row.topic, confirmation: row.status === "warn" ? row.reasons : null,
+      }] : []);
+      return recordApi().note_memory_decide(review.id, action, selection);
+    }, async res => {
+      noteReview = null;
+      noteEdits.delete(review.id);
+      if (res.revision) {
+        showToast(res.count ? res.count + (res.count === 1 ? " memory saved." : " memories saved.") :
+          "This group was saved.", "ok", res.revision, null, "note-memories");
+        historyCache.clear();
+        await refreshOverview(false);
+      } else showToast("Note skipped.", "ok");
+      await loadNotes(false);
+    }, res => {
+      if (res.status !== "review") return;
+      for (const { index, ...issue } of res.issues) Object.assign(review.rows[index], issue, { checked: false });
+      if (noteReview === review) draw("note-review");
+    });
+  }
+
+  function drawNoteConversion() {
+    const info = noteList.conversion;
+    if (!info || !(info.waiting || info.review_count)) return null;
+    const review = info.review[0];
+    const prompt = el("details", { cls: "card-details" }, el("summary", { text: "Show the request" }),
+      el("pre", { cls: "code-out", text: info.request }));
+    const copy = copyButton(info.request, "Copy the request") || actionBtn("Copy the request", "", () => {
+      prompt.open = true;
+      const range = document.createRange();
+      range.selectNodeContents(prompt.querySelector("pre"));
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+    });
+    return el("section", { cls: "steps", id: "note-conversion", "aria-label": "Turn into memories" },
+      el("div", { cls: "steps-head" }, el("h2", { text: "Turn into memories" })),
+      STATE?.workspace?.capture_paused ? el("p", { cls: "warn", text: "Capturing is paused." }) : null,
+      info.waiting ? el("p", { text: info.waiting + (info.waiting === 1 ? " note waiting for an assistant." : " notes waiting for an assistant.") }) : null,
+      info.waiting ? el("p", { cls: "muted", text: "AIKB has no language model and sends nothing over the network itself, so paste the request into a connected assistant with Read and suggest access whose provider will see the chosen note text unless you use a local model." }) : null,
+      info.waiting ? el("div", { cls: "btn-row" }, copy) : null,
+      info.waiting ? prompt : null,
+      info.reading.length ? el("details", { cls: "card-details" }, el("summary", { text: "Notes handed to an assistant" }),
+        ...info.reading.map(job => el("div", { cls: "btn-row" }, el("span", { text: job.path }),
+          actionBtn("Skip this note", "", () => decideNoteReview({ ...job, rows: [] }, "skip"))))) : null,
+      review ? el("div", { cls: "btn-row" },
+        el("span", { text: info.review_count + (info.review_count === 1 ? " note ready for review." : " notes ready for review.") }),
+        actionBtn("Review next note", "", () => openNoteReview(review.id), "go", { "data-focus": "review-next" })) : null);
+  }
+
+  function drawNoteReview(review) {
+    const save = actionBtn("Save the ticked ones", "", () => decideNoteReview(review, "save"), "go", null,
+      () => !review.changed && review.rows.some(row => row.checked));
+    const update = () => updateAvailability(save);
+    const title = el("h2", { text: review.path });
+    const panel = el("section", { cls: "steps", id: "note-review", "aria-label": "Review note memories", tabindex: "-1",
+      "data-focus": "note-review" }, title,
+      el("div", { cls: "btn-row" }, actionBtn("Open note", "", () => readNote({ path: review.path })),
+        actionBtn("Back to notes", "", () => { noteReview = null; draw("review-next"); })));
+    if (review.revision) {
+      panel.append(el("p", { text: "All the ticked memories were saved." }),
+        el("div", { cls: "btn-row" },
+          actionBtn("Undo", "", async () => {
+            await decideNoteReview(review, "skip");
+            if (lastUndoRevision === review.revision) await runUndo(review.revision, "note-memories");
+          }),
+          actionBtn("Done", "", () => decideNoteReview(review, "skip"), "go")));
+      return panel;
+    }
+    if (review.changed) panel.append(el("p", { cls: "warn", text: "The note or the assistant’s access changed. Skip this review and choose the note again." }));
+    if (review.interrupted) panel.append(el("p", { cls: "warn", text: "The save was interrupted. Review your choices before saving again." }));
+    if (!review.rows.length) panel.append(el("p", { text: "The assistant found no memories to suggest." }));
+    review.rows.forEach((row, index) => {
+      const reason = el("p", { cls: "muted", text: [...row.reasons.map(recordReason), row.duplicate].filter(Boolean).join(" ") });
+      const check = el("input", { type: "checkbox", checked: row.checked, disabled: !row.edited && (row.status === "blocked" || row.status === "duplicate"),
+        "aria-label": "Save memory " + (index + 1), on: () => { row.checked = check.checked; noteEdits.set(review.id, review); update(); } });
+      const text = el("textarea", { cls: "field-textarea", rows: 2, maxlength: 1000, "aria-label": "Memory " + (index + 1) });
+      const topic = el("input", { cls: "field-input", type: "text", maxlength: 60, placeholder: "Topic (optional)", "aria-label": "Topic " + (index + 1) });
+      text.value = row.text;
+      topic.value = row.topic;
+      function edit() {
+        row.text = text.value;
+        row.topic = topic.value;
+        row.edited = true;
+        noteEdits.set(review.id, review);
+        check.disabled = false;
+        check.checked = row.checked = Boolean(row.text.trim());
+        update();
+      }
+      text.addEventListener("input", edit);
+      topic.addEventListener("input", edit);
+      panel.append(el("div", { cls: "note-memory-row" },
+        el("label", { cls: "check-inline" }, check, row.heading || "Memory " + (index + 1)),
+        row.text || row.heading ? text : null, row.text || row.heading ? topic : null, reason.textContent ? reason : null));
+    });
+    panel.append(el("div", { cls: "btn-row" }, save, actionBtn("Skip this note", "", () => decideNoteReview(review, "skip"))));
+    return panel;
+  }
+
+  function noteRow(n, i, selection) {
+    const open = () => readNote(n, i);
+    const eligible = i !== undefined && ["todo", "changed"].includes(n.conversion) && !n.queued;
+    const row = el("button", { cls: "row" + (i !== undefined && i === noteAt ? " on" : ""), type: "button", on: open },
       el("span", { cls: "row-text" }, n.title, el("span", { cls: "note-where", text: n.path })),
-      el("small", { text: n.changed }));
+      el("small", { text: n.queued ? "Waiting" : n.conversion === "changed" ? "Note changed · Check again" : n.changed }));
+    if (i !== undefined) row.dataset.at = i;
+    const check = selection && selection.checkbox(eligible ? n.path : null, n.title);
+    return rowActions(check ? el("div", { cls: "msg-select-row" }, el("label", {}, check), row) : row, () => [
+      ["Open", open],
+      eligible ? ["Turn into memories", () => turnNotes([n.path])] : null,
+      n.queue_id ? ["Remove from queue", () => decideNoteReview({ id: n.queue_id, rows: [] }, "skip")] : null,
+      copyTextAction(async () => {
+        const result = await recordApi().note_read(n.path);
+        if (result.status !== "ok" || result.message) throw new Error(result.message);
+        return result.text;
+      }),
+      [showFileLabel(), () => showNoteFile(n.path)],
+    ], selection, n.path, check || row);
   }
 
   function drawNotes() {
@@ -2557,12 +3678,15 @@
     q.value = noteQuery;
     q.addEventListener("input", () => {
       noteQuery = q.value;
+      noteSelection?.sync?.();
+      rememberLocation(true);
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => loadNotes(false), 220);
+      searchTimer = setTimeout(() => { searchEntry = false; loadNotes(false); }, 220);
     });
     const folders = el("select", { id: "note-folder", cls: "field-select", "aria-label": "Folder" });
     folders.addEventListener("change", () => {
       noteFolder = folders.value === "*" ? null : folders.value.slice(1);
+      rememberLocation();
       loadNotes(false);
     });
     folders.add(new Option("All folders", "*", false, noteFolder === null));
@@ -2573,31 +3697,90 @@
 
     const body = el("div", { cls: "body" });
     if (noteList.message) body.appendChild(el("div", { cls: "banner err", text: noteList.message }));
+    if (noteReview) {
+      body.appendChild(drawNoteReview(noteReview));
+      return [top, body];
+    }
+    const conversion = drawNoteConversion();
+    if (conversion) body.appendChild(conversion);
     const from1x = STATE && STATE.workspace && STATE.workspace.from_1x;
-    if (!noteQuery && noteFolder === null && noteList.total) body.appendChild(el("p", { cls: "muted note-intro", text:
-      (from1x ? "Your notes from before the upgrade are here. " : "") + "These are text files in your AIKB folder. Assistants can search the folders you allow." }));
-    let folder = null;
+    if (from1x && !noteQuery && noteFolder === null && noteList.total) {
+      const left = Object.values(noteList.progress || {}).reduce((count, folder) => count + folder.todo, 0);
+      body.appendChild(el("p", { cls: "muted note-intro",
+        text: "AIKB 1.x notes · " + left.toLocaleString() + " left to do" }));
+    }
+    const searching = Boolean(noteQuery.trim());
+    const currentNotes = () => noteList.asked === notesKey();
+    const selectable = noteList.notes.filter(n => (searching || !isFolded(n.folder)) &&
+      (noteFolder === null || n.folder === noteFolder) && ["todo", "changed"].includes(n.conversion) && !n.queued);
+    if (noteSelection) {
+      const visible = new Set(selectable.map(n => n.path));
+      for (const path of noteSelection.rows.keys()) if (!visible.has(path)) noteSelection.rows.delete(path);
+      if (!visible.has(noteSelection.anchor)) noteSelection.anchor = null;
+    }
+    const selection = noteSelection && selectionControls(noteSelection, selectable.map(n => [n.path, n.path]),
+      [["Turn into memories", paths => turnNotes(paths)]], () => { noteSelection = null; draw("note-select"); }, undefined, "note", currentNotes);
+    if (selection) noteSelection.sync = selection.sync;
+    if (selection) body.appendChild(selection.bar);
+    if (!selection && noteList.folders.length) body.appendChild(el("div", { cls: "btn-row note-tools" },
+      searching ? null : actionBtn(noteMode === "todo" ? "Show all notes and documents" : "Show to do", "", () => {
+        noteMode = noteMode === "todo" ? "all" : "todo";
+        loadNotes(false);
+      }),
+      selectable.length ? actionBtn("Select notes", "", () => { noteSelection = newSelection(); draw("note-select-all"); }, "", { "data-focus": "note-select" }) : null));
+    const byFolder = new Map();
     noteList.notes.forEach((n, i) => {
-      if (sorts.note.value === "name" && n.folder !== folder) body.appendChild(el("div", { cls: "list-section-head", text: folderLabel(n.folder) }));
-      if (sorts.note.value === "name" && n.folder !== folder && (noteList.folders.find((f) => f.name === n.folder) || {}).closed) body.appendChild(el("p", { cls: "muted note-intro", text:
-        "Assistants cannot search this folder because of its name. Use only letters without accents, digits, - and _ in the name to change that." }));
-      folder = n.folder;
-      body.appendChild(noteRow(n, i));
+      if (!byFolder.has(n.folder)) byFolder.set(n.folder, []);
+      byFolder.get(n.folder).push([n, i]);
     });
-    if (noteList.next != null) body.appendChild(el("div", { cls: "list-footer" },
+    const shown = noteList.folders.filter(f => searching ? byFolder.has(f.name) : noteFolder === null || noteFolder === f.name);
+    if (!searching && shown.length) body.appendChild(el("div", { cls: "note-fold-controls" },
+      ...[[true, "Fold all"], [false, "Open all"]].map(([fold, label]) => el("button", {
+        cls: "btn sm", type: "button", "data-focus": label, on: () => foldNotes(fold, label),
+      }, label))));
+    for (const folder of shown) {
+      const f = { ...folder, ...noteList.progress?.[folder.name] };
+      const expanded = searching || !isFolded(f.name);
+      const focus = "note-folder:" + f.name;
+      const label = [el("span", { cls: scopeDotClass(f.name), "aria-hidden": "true" }), el("span", { text: folderLabel(f.name) }),
+        el("small", { text: f.kept ? f.count.toLocaleString() + " documents" :
+          f.done.toLocaleString() + " of " + f.count.toLocaleString() + " notes done" })];
+      const heading = searching ? el("div", { cls: "list-section-head" }, ...label)
+        : el("button", { cls: "list-section-head", type: "button", "aria-expanded": String(expanded),
+          "data-focus": focus, on: () => foldNotes(f.name, focus) },
+          el("span", { cls: "folder-arrow" }, iconSvg("chevron")), ...label);
+      const actions = () => [
+        !f.kept && f.todo && !f.closed ? ["Turn into memories", () => turnNotes(null, f.name)] : null,
+        !f.kept ? ["Keep as documents", () => keepNoteFolder(f.name)] : null,
+      ];
+      const menu = !f.kept ? el("button", { cls: "btn sm", type: "button", "aria-label": "Actions for " + folderLabel(f.name),
+        on: event => event.currentTarget.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true })) }, "Actions") : null;
+      const head = el("div", { cls: "note-folder-head" }, heading, menu);
+      if (menu) rowActions(head, actions, null, null, menu);
+      const section = el("section", { cls: "note-folder-group" }, head);
+      if (expanded) {
+        if (f.closed) section.appendChild(el("p", { cls: "muted note-intro", text:
+          "Assistants cannot search this folder because of its name. Use only letters without accents, digits, - and _ in the name to change that." }));
+        for (const [n, i] of byFolder.get(f.name) || []) section.appendChild(noteRow(n, i, selection));
+      }
+      body.appendChild(section);
+    }
+    if (noteList.next != null && noteList.asked === notesKey()) body.appendChild(el("div", { cls: "list-footer" },
       el("button", { cls: "btn", id: "note-more", type: "button", on: () => loadNotes(true) }, "Show more"),
       el("span", { cls: "muted", text: noteList.notes.length + " of " + noteList.found.toLocaleString() })));
-    if (!noteList.notes.length && !noteList.message) body.appendChild(el("div", { cls: "empty" }, el("div", { cls: "empty-inner" },
-      el("p", { text: noteQuery || noteFolder !== null ? "No note matches." : "No notes yet. Text files ending in .md that you put in the personal or work folder of your AIKB show up here." }))));
+    if (!shown.length && !noteList.message) body.appendChild(el("div", { cls: "empty" }, el("div", { cls: "empty-inner" },
+      el("p", { text: searching || noteFolder !== null ? "No note matches." : "No notes yet. Text files ending in .md that you put in the personal or work folder of your AIKB show up here." }))));
     if (noteList.guides && !noteQuery && noteFolder === null && noteList.next == null) {
       const count = noteList.guides === 1 ? "1 guide or instruction file" : noteList.guides + " guides and instruction files";
       const others = el("details", { cls: "card-details note-guides", open: Boolean(noteGuides) }, el("summary", { text: count }),
         el("p", { cls: "muted", text: "Files for assistants, README files, and the folders docs and example." }), ...(noteGuides || []).map((n) => noteRow(n)));
       others.addEventListener("toggle", async () => {
         if (!others.open || noteGuides) return;
+        const navigation = navigationVersion;
         let all = [], next = null;
         do {
           const res = await recordApi().note_list("", null, true, next, sorts.note.value).catch(() => null);
+          if (navigation !== navigationVersion || !others.isConnected) return;
           if (!res || res.status !== "ok") break;
           all = all.concat(res.notes);
           next = res.next;
@@ -2612,9 +3795,12 @@
 
   function drawOpenNote() {
     const n = openNote;
+    const row = noteList.notes.find(row => row.path === n.path) || n;
+    const eligible = !n.message && row && ["todo", "changed"].includes(row.conversion) && !row.queued;
     const top = el("div", { cls: "top" },
       el("button", { cls: "ic", type: "button", "data-focus": "back", on: closeNote }, iconSvg("back"), "All notes", el("kbd", { cls: "hide", text: "Esc" })),
       el("div", { cls: "sp" }), wideToggleBtn(),
+      eligible ? actionBtn("Turn into memories", "", () => turnNotes([n.path])) : null,
       actionBtn(showFileLabel(), "", () => showNoteFile(n.path), "", { "data-focus": "show-file" }));
     const read = el("div", { cls: "read note-read" },
       el("p", { cls: "muted", text: n.path + (n.changed ? " · " + n.changed : "") }),
@@ -2638,7 +3824,7 @@
     noteAsk++;  // the next note, if it was still being read, stays closed
     openNote = null;
     draw("list-row");
-    if (noteList.asked !== noteQuery + "\n" + noteFolder) loadNotes(false);
+    if (noteList.asked !== notesKey()) loadNotes(false);
   }
 
   // --------------------------------------------------------------------------
@@ -2646,11 +3832,26 @@
   // --------------------------------------------------------------------------
 
   const FIRST_QUESTION = "Search AIKB: what do you know about me?";
-  let stepsTimer = 0;
+  let restartWaiting = [];
+  let restartRead = 0;
 
   // Newer versions. AIKB looks by itself only after the person chose how often.
   const UPDATE_CHOICES = [["daily", "Every day"], ["weekly", "Every week"], ["monthly", "Every month"], ["off", "Only when I ask"]];
-  let newerVersion = "", updateAsk = 0;
+  let newerVersion = "", updateAsk = 0, canInstall = false;
+  let updateAnswer = "", updateLooking = false;
+  let updateJob = {}, updateVersion = "", updateStarting = false, updateCancelling = false, updateRestarting = false;
+  let updateStateAsked = false, updateCancelTurn = 0;
+
+  function updateWording() {
+    for (const words of document.querySelectorAll("[data-update-wording]")) {
+      words.textContent = canInstall ? "Nothing is installed until you click Update now." : words.dataset.updateWording;
+    }
+  }
+
+  function updateWordingNode(tag, cls, fallback) {
+    return el(tag, { cls, "data-update-wording": fallback,
+      text: canInstall ? "Nothing is installed until you click Update now." : fallback });
+  }
 
   function setNewer(version) {
     if (version === newerVersion) return;
@@ -2659,18 +3860,215 @@
   }
 
   function drawMenuInPlace() {
-    const held = menuEl.contains(document.activeElement) ? document.activeElement.title : null;
+    const held = menuEl.contains(document.activeElement) ? (document.activeElement.dataset.menuView || document.activeElement.title) : null;
     drawMenu();
     if (held === null) return;
     const buttons = [...menuEl.querySelectorAll("button")];
-    (buttons.find((b) => b.title === held) || buttons[buttons.length - 1]).focus();
+    (buttons.find((b) => (b.dataset.menuView || b.title) === held) || buttons[buttons.length - 1]).focus();
   }
 
   async function lookForUpdate() {
+    if (updateLooking) return;
     const mine = ++updateAsk;
     const res = await recordApi().updates_due().catch(() => null);
-    if (mine !== updateAsk || !res || res.status === "off") return;  // a later choice or click counts, not this answer
-    setNewer(res.status === "new" ? res.version : "");
+    if (mine !== updateAsk || !res) return;  // a later choice or click counts, not this answer
+    if (typeof res.can_install === "boolean") {
+      canInstall = res.can_install;
+      updateWording();
+    }
+    if (res.status !== "off") {
+      updateAnswer = "";
+      setNewer(res.status === "new" ? res.version : "");
+    }
+    showUpdate();
+  }
+
+  const updateRunning = () => updateJob.step === "download" || updateJob.step === "check";
+  const updateRetry = () => updateJob.step === "error" || updateJob.step === "cancelled";
+  const offeredUpdate = () => newerVersion || (updateRetry() ? updateVersion : "");
+  const hasMessageText = draft => draft && Boolean(draft.subject.trim() || draft.body.trim() || draft.other.trim());
+
+  function unsavedUpdateChanges() {
+    return drafts.size || toldDrafts.size || noteEdits.size || accessDrafts.size ||
+      hasMessageText(msgDraft) || windowTrail.some(place => hasMessageText(place.draftMessage));
+  }
+
+  function updateInterrupted() {
+    return busy || syncing || undoWaits || folderRestart || notesAsk.childElementCount ||
+      document.querySelector("dialog[open], #connect-card[aria-busy=true], .row-menu");
+  }
+
+  async function restartUpdate(automatic) {
+    if (updateRestarting || updateJob.step !== "ready") return;
+    if (updateInterrupted()) {
+      if (!automatic) showToast("AIKB is still working on something. Try again in a moment.", "err");
+      return;
+    }
+    const unsaved = unsavedUpdateChanges();
+    if (unsaved && (automatic || !await recordConfirm("Restart AIKB?",
+      "Your unsaved text and changes will be lost.", "Restart AIKB"))) return;
+    if (updateRestarting || updateInterrupted()) return;
+    const focused = document.activeElement;
+    updateRestarting = true;
+    mainEl.inert = menuEl.inert = true;
+    showUpdate();
+    const res = await recordApi().updates_install_restart().catch(() => null);
+    if (res?.status === "ok") return;
+    updateRestarting = false;
+    mainEl.inert = menuEl.inert = false;
+    updateJob.message = res?.message || "AIKB could not restart. Try again.";
+    showUpdate();
+    focused?.focus({ preventScroll: true });
+    if (!$("updates-answer")) showToast(updateJob.message, "err");
+  }
+
+  async function pollUpdate() {
+    if (updateCancelling) {
+      setTimeout(pollUpdate, 500);
+      return;
+    }
+    const cancelTurn = updateCancelTurn;
+    const res = await recordApi().updates_install_state().catch(() => null);
+    if (!res || res.status === "error" || updateCancelling || cancelTurn !== updateCancelTurn) {
+      setTimeout(pollUpdate, 500);
+      return;
+    }
+    const previousStep = updateJob.step;
+    updateJob = res.step ? res : { step: "error", message: "AIKB could not find the update. Try again." };
+    if (updateJob.step === "ready") updateJob.message = "";
+    showUpdate();
+    if (!$("updates-answer") && previousStep !== updateJob.step) announceToReader(updateWords());
+    if (updateRunning()) setTimeout(pollUpdate, 500);
+    else if (updateJob.step === "ready") restartUpdate(true);
+  }
+
+  async function installUpdate() {
+    const version = offeredUpdate();
+    if (!canInstall || !version || updateLooking || updateStarting || updateRunning() || updateJob.step === "ready") return;
+    updateStarting = true;
+    updateVersion = version;
+    updateJob = {};
+    showUpdate();
+    const res = await recordApi().updates_install().catch(() => null);
+    updateStarting = false;
+    updateJob = res?.status === "ok" ? { step: "download" } :
+      { step: "error", message: res?.message || "AIKB could not start the update. Try again." };
+    showUpdate();
+    if (updateRunning()) pollUpdate();
+  }
+
+  async function cancelUpdate() {
+    const ready = updateJob.step === "ready";
+    if (updateCancelling || updateRestarting || !ready && !updateRunning()) return;
+    updateCancelling = true;
+    updateCancelTurn++;
+    showUpdate();
+    const res = await recordApi().updates_install_cancel().catch(() => null);
+    updateCancelling = false;
+    if (ready && res?.status === "ok") updateJob = { step: "cancelled", message: "The update was cancelled." };
+    showUpdate();
+    if (res?.status !== "ok") showToast(res?.message || "AIKB could not cancel the update.", "err");
+  }
+
+  async function loadUpdateResult() {
+    if (updateStateAsked) return;
+    updateStateAsked = true;
+    const res = await recordApi().updates_install_state().catch(() => null);
+    const version = STATE?.version;
+    if (res?.result === "updated") showToast("AIKB was updated to " + version +
+      ". Restart Claude, Codex and your other assistants so they use it too.", "ok");
+    if (res?.result === "failed") showToast("AIKB could not install the update. You still have " + version + ".", "err");
+  }
+
+  function updateWords() {
+    switch (updateJob.step) {
+      case "download": return "Downloading AIKB " + updateVersion;
+      case "check": return "Checking the download";
+      case "ready": return updateJob.message || (/Win/.test(navigator.platform)
+        ? "AIKB will close and reopen. The update can take about a minute."
+        : "The update is ready. AIKB closes and opens again.");
+      case "error":
+      case "cancelled": return updateJob.message;
+    }
+    if (updateStarting) return "Starting the download…";
+    if (updateLooking) return "Asking GitHub…";
+    return updateAnswer || (newerVersion ? "AIKB " + newerVersion + " is out." : "");
+  }
+
+  function showUpdate(card = $("updates-controls")) {
+    if (!card) return;
+    const part = id => card.querySelector("#updates-" + id);
+    const step = updateJob.step;
+    const running = updateRunning(), downloading = step === "download";
+    const ready = step === "ready", retry = updateRetry();
+    const offer = Boolean(offeredUpdate()) && !updateLooking && !updateStarting && !running && !ready;
+    const words = updateWords();
+    const answer = part("answer");
+    answer.classList.toggle("sr-only", downloading);
+    if (answer.textContent !== words) answer.textContent = words;
+    part("look").disabled = updateLooking || updateStarting || running || ready;
+    part("install").hidden = !offer || !canInstall;
+    const open = part("open");
+    open.hidden = !offer;
+    open.classList.toggle("go", !canInstall);
+    open.textContent = canInstall && !retry ? "What's new" : "Open the download page";
+    part("cancel").hidden = !running && !ready;
+    part("cancel").disabled = updateCancelling || updateRestarting;
+    part("restart").hidden = !ready;
+    part("restart").disabled = updateRestarting;
+    const progress = part("progress");
+    progress.hidden = !running;
+    const label = part("progress-label");
+    label.hidden = !downloading;
+    const mb = bytes => Math.round((bytes || 0) / 1_000_000);
+    if (downloading) label.textContent = words + ": " + mb(updateJob.done) +
+      (updateJob.total > 0 ? " of " + mb(updateJob.total) : "") + " MB";
+    if (downloading && updateJob.total > 0) {
+      progress.max = updateJob.total;
+      progress.value = updateJob.done;
+    } else progress.removeAttribute("value");
+  }
+
+  function drawUpdate() {
+    const button = (id, text, on, primary) => el("button", {
+      cls: primary ? "btn go" : "btn", type: "button", id: "updates-" + id, on,
+    }, text);
+    const card = el("div", { id: "updates-controls" },
+      el("div", { cls: "btn-row" },
+        button("look", "Check for a newer version", async () => {
+          updateAsk++;
+          updateJob = {};
+          updateLooking = true;
+          showUpdate();
+          const res = await recordApi().updates_look().catch(() => ({ message: "AIKB could not check. Try again." }));
+          if (typeof res.can_install === "boolean") {
+            canInstall = res.can_install;
+            updateWording();
+          }
+          if (res.status === "new" || res.status === "current") setNewer(res.version || "");
+          updateAnswer = res.message;
+          updateLooking = false;
+          showUpdate();
+          if (view === "help") $("updates-look")?.focus();
+        }),
+        button("install", "Update now", installUpdate, true),
+        button("open", "Open the download page", async () => {
+          const res = await recordApi().updates_open();
+          if (res.status !== "ok") {
+            if (updateJob.step) showToast(res.message, "err");
+            else {
+              updateAnswer = res.message;
+              showUpdate();
+            }
+          }
+        }),
+        button("cancel", "Cancel", cancelUpdate),
+        button("restart", "Restart AIKB", () => restartUpdate(false), true)),
+      el("p", { cls: "muted", id: "updates-answer", role: "status", "aria-live": "polite" }),
+      el("label", { cls: "muted", id: "updates-progress-label", for: "updates-progress" }),
+      " ", el("progress", { id: "updates-progress", "aria-labelledby": "updates-answer" }));
+    showUpdate(card);
+    return card;
   }
 
   // Memory files that were changed outside AIKB
@@ -2688,6 +4086,16 @@
 
   // Draw again without moving the keyboard focus. Someone who is typing or choosing sees it with the next change instead.
   // The buttons of the card never get the focus this way: it may be about another change now, and Enter would accept it.
+  function drawAroundCursor() {
+    const at = document.activeElement;
+    const typed = mainEl.contains(at) && at.id && /^(INPUT|TEXTAREA)$/.test(at.tagName) ? [at.id, at.value, at.selectionStart, at.selectionEnd] : null;
+    draw();
+    const box = typed && $(typed[0]);
+    if (!box || box.value !== typed[1]) return;
+    box.focus({ preventScroll: true });
+    if (typed[2] !== null) box.setSelectionRange(typed[2], typed[3]);
+  }
+
   function drawInPlace() {
     const at = document.activeElement;
     drawMenuInPlace();
@@ -2699,13 +4107,15 @@
     const place = like().indexOf(at);
     draw(undefined, true);
     const node = like()[place];
-    if (node) node.focus({ preventScroll: true });
-    else restoreFocus(openMemory ? "edit" : "list-row");
+    if (node) {
+      if (waiting.has(node)) waitingFocus = node;
+      node.focus({ preventScroll: true });
+    } else restoreFocus(openMemory ? "edit" : "list-row");
   }
 
   async function settleFile(row, keep) {
     if (busy) return;
-    busy = true;
+    startAction();
     filesAsk++;  // an answer from before this click no longer counts
     try {
       if (keep && !await mayKeep(row.after, row.after_topic)) return;
@@ -2718,7 +4128,7 @@
     } catch (_) {
       showToast("AIKB could not do that. Try again.", "err");
     } finally {
-      busy = false;
+      release();
     }
     await refreshOverview(true, openMemory ? "edit" : "list-row");
   }
@@ -2800,7 +4210,8 @@
     const sel = updateSelect("update-often", "daily");
     return el("section", { cls: "steps", id: "update-question", "aria-label": "New versions" },
       el("div", { cls: "steps-head" }, el("h2", { text: "Look for new versions?" })),
-      el("p", { cls: "muted", text: "AIKB asks GitHub and tells you when one is out. GitHub sees your internet address, and nothing about your files. AIKB never installs anything by itself." }),
+      el("p", { cls: "muted" }, "AIKB asks GitHub and tells you when one is out. GitHub sees your internet address, and nothing about your files. ",
+        updateWordingNode("span", "", "AIKB never installs anything by itself.")),
       el("div", { cls: "btn-row" }, sel, el("button", { cls: "btn go", type: "button", id: "update-save", on: async () => {
         const res = await recordApi().set_app_setting("update_check", sel.value);
         if (res.status !== "ok") return showToast(res.message, "err");
@@ -2811,7 +4222,6 @@
   }
 
   function firstSteps() {
-    clearTimeout(stepsTimer);
     const open = records.first_steps;
     if (!open) return null;
     const grants = ((STATE && STATE.workspace) || {}).grants || {};
@@ -2832,18 +4242,18 @@
     const steps = [
       { done: (records.active_count || 0) > 0, title: "Save something your assistants should know",
         help: "One thing is enough, such as how you like answers written.",
-        buttons: () => [go("Add a memory", () => { adding = true; addScopeValue = "personal"; draw(); }, true)] },
+        buttons: () => [go("Add a memory", () => { startAdding(); addScopeValue = "personal"; draw(); }, true)] },
       { done: connected.length > 0, title: "Connect an app",
         help: "AIKB finds the apps on this computer that your assistants run in, such as Claude Code or Codex.",
         buttons: () => [go("Choose an app", () => goView("bot", ""), true)] },
       { done: Boolean(ready.length || found), title: "Choose what it may read",
         help: "Connecting gives no access. You decide what " + app + " can see.",
-        buttons: () => [go("Choose access", () => goView("bot", ""), true)] },
+        buttons: () => [go("Choose access", () => goView("bot", "", true), true)] },
       { done: Boolean(found), title: "Ask it something",
         help: empty ? assistantName(empty) + " searched AIKB but found nothing. Check that it may read the place where you saved your memory."
           : "Close and reopen " + app + ", start a new chat and paste this. The step is ticked when it finds your memory.",
         extra: () => el("pre", { cls: "code-out", text: FIRST_QUESTION }),
-        buttons: () => [copyButton(FIRST_QUESTION, "Copy the question"), empty ? go("Choose access", () => goView("bot", "")) : null] },
+        buttons: () => [copyButton(FIRST_QUESTION, "Copy the question"), empty ? go("Choose access", () => goView("bot", "", true)) : null] },
       { done: Boolean(remote || open.local), title: remote ? "Connected to your repository" : "Keep a second copy",
         help: "A private repository keeps your memories safe if this computer breaks, and brings them to your other computers.",
         buttons: () => [go("Connect a repository", () => { connectOpen = true; goView("sync", ""); }, true),
@@ -2851,14 +4261,8 @@
     ];
     const left = steps.filter(s => !s.done), next = left[0];
     const close = async () => { await recordApi().first_steps("close"); await refreshOverview(false, "list-row"); };
-    // Only while waiting for the assistant's first search, and only for that news.
-    if (next && next.title === "Ask it something") stepsTimer = setTimeout(async function look() {
-      if (view !== "mem" || openMemory || adding) return;
-      const res = await recordApi().assistants_used().catch(() => null);
-      if (res && JSON.stringify(res.used) !== JSON.stringify(records.last_used)) { records.last_used = res.used; draw(); }
-      else stepsTimer = setTimeout(look, 3000);
-    }, 3000);
-    return el("section", { cls: "steps", id: "first-steps", "aria-label": "Getting started" },
+    return el("section", { cls: "steps", id: "first-steps", "aria-label": "Getting started",
+      "data-wait-search": next?.title === "Ask it something" ? "yes" : null },
       el("div", { cls: "steps-head" },
         el("h2", { text: left.length ? "Getting started" : "You are set up" }),
         el("span", { cls: "muted", text: (steps.length - left.length) + " of " + steps.length }),
@@ -2878,6 +4282,66 @@
   // View: Assistants
   // --------------------------------------------------------------------------
 
+  function restartBox(harness) {
+    const box = el("div", { "data-restart": harness || "", "aria-live": "polite" });
+    showRestart(box);
+    return box;
+  }
+
+  function showRestart(box) {
+    const id = box.dataset.restart;
+    const rows = restartWaiting.filter(row => !id || row.id === id && (row.place || "") === harnessPlace);
+    const key = JSON.stringify(rows);
+    if (key === box.dataset.waiting) return;
+    box.dataset.waiting = key;
+    const focused = box.contains(document.activeElement);
+    if (!rows.length) {
+      fill(box);
+      if (focused) (id ? box.closest("[data-harness]")?.querySelector("button") : $("q"))?.focus();
+      return;
+    }
+    const names = [...new Set(rows.map(row => row.name))].sort();
+    const title = "Restart " + new Intl.ListFormat("en").format(names) + " to finish";
+    fill(box, el("div", { cls: "banner" },
+      el("strong", { text: title }),
+      el("p", { text: "It loads AIKB when it starts. Quit it completely and open it again; closing the window is not always enough. In a terminal, end the session and start a new one." }),
+      el("button", { cls: "btn sm", type: "button", "aria-label": "I restarted it. " + title, on: async () => {
+        const mine = ++restartRead;
+        const res = await recordApi().restart_dismiss(rows).catch(() => null);
+        if (res?.status !== "ok") return showToast(res?.message || "AIKB could not save that. Try again.", "err");
+        if (mine === restartRead) updateRestart(res);
+        else loadRestart();
+      } }, "I restarted it")));
+    if (focused) box.querySelector("button").focus();
+  }
+
+  function updateRestart(res) {
+    restartWaiting = res.waiting;
+    document.querySelectorAll("[data-restart]").forEach(showRestart);
+  }
+
+  async function loadRestart() {
+    const mine = ++restartRead;
+    const res = await recordApi().restart_hints().catch(() => null);
+    if (mine === restartRead && res?.status === "ok") updateRestart(res);
+  }
+
+  async function watchAssistants() {
+    try {
+      const hint = document.querySelector("[data-restart]") ? loadRestart() : null;
+      if (document.querySelector('[data-wait-search="yes"]')) {
+        const res = await recordApi().assistants_used().catch(() => null);
+        if (res && JSON.stringify(res.used) !== JSON.stringify(records.last_used)) {
+          records.last_used = res.used;
+          if (view === "mem" && !openMemory && !adding && !busy) draw();
+        }
+      }
+      await hint;
+    } finally {
+      setTimeout(watchAssistants, 3000);
+    }
+  }
+
   let harnessTrouble = "";
   function connectedApps() {
     return (harnesses || []).filter(h => h.state === "connected").map(h => h.id).sort();
@@ -2894,19 +4358,59 @@
     if (asked) guidesFirst = guides.some(f => f.changes.length);
     harnessTrouble = res.status === "ok" ? "" : res.message;
     if (view !== "bot" || told) return;
-    if ($("none-connected")) $("none-connected").hidden = false;
-    const choosing = (document.activeElement || {}).id === "harness-place";
-    // Only the list of apps where that is enough, so what the person types below stays
-    if ($("who-sees").dataset.connected === connectedApps().join(" ")) {
-      $("harnesses").replaceWith(drawHarnesses());
+    redrawHarnesses(true);
+  }
+
+  function assistantFocus() {
+    const active = document.activeElement;
+    if (!active?.closest("#harnesses, #who-sees, #old-guides, #assistant-test")) return () => {};
+    const owner = active.closest("[id], [data-assistant], [data-harness], [data-guide]");
+    const key = ["id", "data-assistant", "data-harness", "data-guide"].find(key => owner.hasAttribute(key));
+    const selector = "[" + key + '="' + CSS.escape(owner.getAttribute(key)) + '"]';
+    const label = node => node.getAttribute("aria-label") || (node.matches("input") ? node.closest("label")?.textContent : node.textContent);
+    const name = label(active);
+    const input = active.matches('input[type="text"]');
+    return () => {
+      if (active.isConnected) return;
+      const parent = document.querySelector(selector);
+      if (!parent) return;
+      const candidates = [...parent.querySelectorAll(active.localName)];
+      const next = owner === active ? parent : candidates.find(node => label(node) === name)
+        || (active.matches("summary") ? candidates[0] : null);
+      if (!next || next.closest("[hidden]")) return;
+      for (let detail = next.parentElement.closest("details"); detail; detail = detail.parentElement.closest("details")) {
+        if (detail.firstElementChild !== next) detail.open = true;
+      }
+      if (input) {
+        next.value = active.value;
+        next.setSelectionRange(active.selectionStart, active.selectionEnd, active.selectionDirection);
+      }
+      next.focus({ preventScroll: true });
+    };
+  }
+
+  function redrawHarnesses(reloadGuides = false) {
+    const restore = assistantFocus();
+    const card = $("harnesses");
+    const otherName = $("harness-other")?.value;
+    const moreOpen = $("harness-more")?.open;
+    const connected = connectedApps().join(" ");
+    const other = $("who-sees");
+    const editing = harnessOffersAccess(harnessOpen) ? harnessOpen.id : "";
+    const moveAccess = other.dataset.connected !== connected || other.dataset.editing !== editing;
+    if (moveAccess) other.replaceChildren();
+    card.replaceWith(drawHarnesses());
+    if (moveAccess) {
+      other.replaceWith(drawOtherAssistants());
+      updateTestAssistants($("test-assistant"), $("assistant-test"));
+    }
+    if ($("harness-other") && otherName !== undefined) $("harness-other").value = otherName;
+    if (moreOpen && $("harness-more")) $("harness-more").open = true;
+    if (reloadGuides) {
       $("old-guides").remove();
       $("harnesses")[guidesFirst ? "before" : "after"](drawGuides());
-    } else {
-      const at = document.activeElement || {}, spot = at.id === "test-query" ? [at.selectionStart, at.selectionEnd] : null;
-      draw();
-      if (spot && $("test-query")) { $("test-query").focus(); $("test-query").setSelectionRange(...spot); }
     }
-    if (choosing && $("harness-place")) $("harness-place").focus();
+    restore();
   }
 
   // Instructions of AIKB 1.x that do not work any more ----------------------
@@ -2952,7 +4456,7 @@
 
   async function guidesDo(call, files, done) {
     if (busy) return;
-    busy = true;
+    startAction();
     const place = harnessPlace || null;
     let count = 0, res = null;
     try {
@@ -2965,10 +4469,11 @@
       else showToast(files.length === 1 ? res.message : done(count), "ok");
       guideOpen = "";
       await loadGuides();
+      loadRestart();  // not awaited: a click must not wait for it
       const next = document.querySelector("#old-guides button");
       if (next) next.focus();
     } finally {
-      busy = false;
+      release();
     }
   }
 
@@ -3037,62 +4542,192 @@
 
   async function harnessDo(call, focusId) {
     if (busy) return;
-    busy = true;
+    startAction();
+    const panel = harnessOpen, place = harnessPlace;
     try {
-      const res = await call();
-      showToast(res.message, res.status === "ok" ? "ok" : "err");
-      if (res.status === "ok") harnessOpen = null;
-      else if (harnessOpen) { // show the settings as they are now
-        const now = await recordApi().harness_preview(harnessOpen.id, harnessPlace || null);
-        harnessOpen = now.status === "ok" ? now : null;
+      let res;
+      try {
+        res = await call();
+      } catch (_) {
+        res = { status: "error", message: "AIKB could not finish this change. Try again." };
       }
+      showToast(res.message, res.partial ? "warn" : res.status === "ok" ? "ok" : "err");
+      if (harnessOpen === panel && place === harnessPlace) {
+        if (res.status === "ok") harnessOpen = null;
+        else if (panel) { // refresh the preview token and keep the choices
+          const now = await recordApi().harness_preview(panel.id, place || null);
+          if (harnessOpen === panel && place === harnessPlace) {
+            if (now.status === "ok") harnessOpen = { ...now, choices: panel.choices };
+          }
+        }
+      }
+      if (res.accessChanged) await refreshOverview(false);
       await loadHarnesses();
-      const row = focusId && document.querySelector('[data-harness="' + focusId + '"] button');
-      if (row) row.focus();
+      loadRestart();  // not awaited: a click must not wait for it
+      const row = focusId && document.querySelector('[data-harness="' + focusId + '"]');
+      if (row && document.activeElement === document.body) {
+        (row.querySelector(".harness-access-choice select") || row.querySelector(".harness-access > summary")
+          || row.querySelector("button"))?.focus();
+      }
     } finally {
-      busy = false;
+      release();
     }
   }
 
   async function openHarness(id) {
+    const navigation = navigationVersion;
     const place = harnessPlace;
     const res = await recordApi().harness_preview(id, place || null);
-    if (view !== "bot" || place !== harnessPlace) return;  // looking somewhere else by now
+    if (navigation !== navigationVersion || view !== "bot" || place !== harnessPlace) return;
     if (res.status !== "ok") return showToast(res.message, "err");
     harnessOpen = res;
-    $("harnesses").replaceWith(drawHarnesses());
-    const first = document.querySelector('[data-harness="' + id + '"] .harness-panel button');
+    redrawHarnesses();
+    const panel = document.querySelector('[data-harness="' + id + '"] .harness-panel');
+    const first = panel?.querySelector("select") || panel?.querySelector("button");
     if (first) first.focus();
   }
 
+  function copyTextAction(text, label = "Copy text") {
+    if (!text || !navigator.clipboard) return null;
+    return [label, async () => {
+      try {
+        if (typeof text === "function" && typeof ClipboardItem === "function") {
+          // Start the write while the click is active, even if reading the note takes time.
+          await navigator.clipboard.write([new ClipboardItem({
+            "text/plain": text().then(value => new Blob([value], { type: "text/plain" })),
+          })]);
+        } else {
+          await navigator.clipboard.writeText(typeof text === "function" ? await text() : text);
+        }
+        showToast("Copied.", "ok");
+      } catch (_) {
+        showToast("Select the text and copy it.", "warn");
+      }
+    }];
+  }
+
   function copyButton(text, label) {
-    return navigator.clipboard ? el("button", {
-      cls: "btn sm",
-      type: "button",
-      on: () => navigator.clipboard.writeText(text).then(() => showToast("Copied.", "ok"), () => showToast("Select the text and copy it.", "warn")),
-    }, label) : null;
+    const action = copyTextAction(text, label);
+    return action ? el("button", { cls: "btn sm", type: "button", on: action[1] }, action[0]) : null;
+  }
+
+  async function setupStep(call, failure, failures) {
+    try {
+      if ((await call()).status === "ok") return true;
+    } catch (_) {
+      // Keep going after an independent setup step fails.
+    }
+    failures.push(failure);
+    return false;
+  }
+
+  function harnessOffersAccess(p) {
+    return p?.can_connect && (p.state !== "connected" || p.reconnect);
   }
 
   function harnessPanel(p) {
     const replaces = p.replaces && (p.foreign
       ? p.name + " already has something called aikb that this AIKB did not add. Connecting replaces it."
       : p.name + " points to another copy of AIKB. Connecting updates it.");
-    const add = p.can_connect && p.state !== "connected";
+    const add = harnessOffersAccess(p);
+    const grant = assistantWorkspace().grants?.[p.id];
+    const choices = p.choices ??= { access: grant?.mode && grant.mode !== "none" ? grant : { mode: "read-write" }, permission: true, line: true };
+    const access = add && accessFields(p.id, choices.access, () => {
+      choices.access = { mode: access.mode(), domains: access.chosen() };
+    });
+    const rule = add && p.permission;
+    const line = add && p.line;
+    const check = rule && el("input", { type: "checkbox", checked: choices.permission });
+    const tell = line && el("input", { type: "checkbox", checked: choices.line });
+    const permissionPreview = rule && el("div", { hidden: !choices.permission },
+      el("p", { cls: "muted", text: "Permission in " + rule.file }),
+      el("pre", { cls: "code-out", text: rule.text }), permissionNote(rule));
+    const linePreview = line && el("div", { hidden: !choices.line },
+      el("p", { cls: "muted", text: "One line at the end of " + line.file }), el("pre", { cls: "code-out", text: line.text }));
+    if (check) check.addEventListener("change", () => {
+      choices.permission = check.checked;
+      permissionPreview.hidden = !check.checked;
+    });
+    if (tell) tell.addEventListener("change", () => {
+      choices.line = tell.checked;
+      linePreview.hidden = !tell.checked;
+    });
+    const snippet = el("pre", { cls: "code-out", text: p.snippet });
+    async function connect() {
+      const place = harnessPlace || null;
+      const mode = access.mode(), chosen = access.chosen();
+      const allow = check?.checked, instruct = tell?.checked;
+      choices.access = { mode, domains: chosen };
+      if (check) choices.permission = allow;
+      if (tell) choices.line = instruct;
+      const api = recordApi();
+      const res = await api.harness_connect(p.id, {
+        connection: p.token, permission: allow ? rule.token || "" : null, defer_permission: true,
+      }, place);
+      if (res.status !== "ok") return res;
+      accessOpen.delete(p.id);
+      accessDrafts.delete(p.id);
+      const failures = [];
+      let accessChanged = false;
+      if (mode === "none" || !chosen.length) {
+        if (grant?.mode && grant.mode !== "none") accessChanged = await setupStep(() => api.disconnect_assistant(p.id),
+          "AIKB could not remove its access.", failures);
+      } else if (accessKey(mode, chosen) !== accessKey(grant?.mode, grant?.domains)) {
+        accessChanged = await setupStep(() => api.set_assistant_access(p.id, mode, chosen, grant?.projects ?? null),
+          "AIKB could not save its access.", failures);
+        if (!accessChanged) accessDrafts.set(p.id, { was: accessKey(grant?.mode, grant?.domains), mode, domains: chosen });
+      }
+      const permissionFailure = "AIKB could not save its permission.";
+      if (res.permission_failed) failures.push(res.permission_message || permissionFailure);
+      else if (allow && res.permission_token != null) await setupStep(
+        () => api.harness_permission({ id: p.id, enable: true }, res.permission_token, place), permissionFailure, failures);
+      if (instruct) await setupStep(() => api.harness_line(p.id, true, place), "AIKB could not add its instruction line.", failures);
+      if (res.words_failed) failures.push("AIKB could not add your own words to its instructions.");
+      return { status: "ok", accessChanged, partial: failures.length > 0,
+        message: [p.name + " is connected. Restart it to finish.", ...failures].join(" ") };
+    }
+    const addLabel = (p.reconnect ? "Reconnect " : p.foreign ? "Replace in " : "Add to ") + p.name;
+    const go = add && whenFree(el("button", {
+      cls: "btn sm go", type: "button",
+      on: () => {
+        if (busy) return;
+        p.connecting = true;
+        go.textContent = "Connecting…";
+        close.disabled = true;
+        return harnessDo(async () => {
+          try {
+            return await connect();
+          } finally {
+            p.connecting = close.disabled = false;
+            updateAvailability(go);
+            go.textContent = addLabel;
+          }
+        }, p.id);
+      },
+    }, p.connecting ? "Connecting…" : addLabel), () => !p.connecting);
+    const close = el("button", { cls: "btn sm", type: "button", disabled: p.connecting, on: () => {
+      harnessOpen = null;
+      redrawHarnesses();
+      document.querySelector('[data-harness="' + p.id + '"] .item-head button')?.focus();
+    } }, "Close");
     return el("div", { cls: "harness-panel" },
       p.message ? el("div", { cls: "banner warn", text: p.message }) : null,
       replaces ? el("div", { cls: "banner warn", text: replaces }) : null,
       p.note ? el("p", { cls: "muted", text: p.note }) : null,
-      el("p", { cls: "muted", text: (add ? "AIKB will add this to " : "Add this to ") + p.file + (add ? ". Your other settings stay the same." : ", next to what is there.") }),
-      el("pre", { cls: "code-out", text: p.snippet }),
-      el("div", { cls: "btn-row" },
-        add ? el("button", {
-          cls: "btn sm go",
-          type: "button",
-          on: () => harnessDo(() => recordApi().harness_connect(p.id, p.token, harnessPlace || null), p.id),
-        }, (p.foreign ? "Replace in " : "Add to ") + p.name) : null,
-        copyButton(p.snippet, "Copy settings"),
-        el("button", { cls: "btn sm", type: "button", on: () => { harnessOpen = null; $("harnesses").replaceWith(drawHarnesses()); } }, "Close")
-      )
+      add ? null : el("p", { cls: "muted", text: "Add this to " + p.file + ", next to what is there." }),
+      access ? el("div", { cls: "harness-access-choice" },
+        el("h3", { text: "What may " + p.name + " see?" }),
+        !hasAccess(grant || {}) ? el("p", { cls: "muted", text: "Tick what it may see. You can change this later." }) : null,
+        el("div", { cls: "btn-row" }, ...access.fields)) : null,
+      check ? el("label", { cls: "check-inline" }, check, " Let " + p.name + " use AIKB without asking each time") : null,
+      check ? el("p", { cls: "muted", text: permissionScope }) : null,
+      tell ? el("label", { cls: "check-inline" }, tell, " Tell " + p.name + " to look in AIKB when it matters") : null,
+      tell ? el("p", { cls: "muted", text: "Without this, " + p.name + " often answers without looking." }) : null,
+      add ? el("details", { cls: "card-details" },
+        el("summary", { text: "Show what changes" }),
+        el("p", { cls: "muted", text: "Your other settings stay the same. The connection goes in " + p.file }),
+        snippet, copyButton(p.snippet, "Copy settings"), permissionPreview, linePreview) : snippet,
+      el("div", { cls: "btn-row" }, go, !add ? copyButton(p.snippet, "Copy settings") : null, close)
     );
   }
 
@@ -3113,18 +4748,67 @@
       el("div", { cls: "btn-row" }, line.state === "unreadable" ? null : button("Add this line", () => set(true), "go"), copyButton(line.text, "Copy the line")));
   }
 
-  // Connected, but nothing it may read yet: easy to miss, because that choice is further down the page
+  const permissionScope = "What it may see is still your choice, and suggested memories still follow your Inbox settings.";
+
+  function permissionNote(rule) {
+    const text = {
+      blocked: "Your settings already ask about or block AIKB.",
+      choice: "You already chose an AIKB permission in this file.",
+      manual: "Add this line under the AIKB server in Codex’s settings.",
+      unreadable: "AIKB cannot read this file safely.",
+    }[rule.state];
+    return text || rule.note ? el("p", { cls: "muted", text: [text, rule.note].filter(Boolean).join(" ") }) : null;
+  }
+
+  function harnessPermission(h, button) {
+    const rule = h.permission;
+    if (!rule) {
+      if (["opencode", "pi"].includes(h.id)) return null;
+      const text = {
+        "claude-desktop": "When Claude asks about AIKB, choose Always allow.",
+        "copilot-cli": "When Copilot asks about AIKB, choose the option that remembers it. It remembers it for each folder.",
+      }[h.id] || "If " + h.name + " asks before using AIKB, choose its option to always allow it.";
+      return el("p", { cls: "muted under-field", text });
+    }
+    const set = enable => harnessDo(() => recordApi().harness_permission({ id: h.id, enable }, rule.token || null, harnessPlace || null), h.id);
+    if (rule.state === "on") return el("details", { cls: "card-details harness-line" },
+      el("summary", { text: h.name + " can use AIKB without asking" }),
+      permissionNote(rule),
+      rule.removable ? el("div", { cls: "btn-row" }, button("Ask again", () => set(false)))
+        : el("p", { cls: "muted", text: "You already allowed AIKB in " + rule.file + "." }));
+    return el("div", { cls: "harness-line" },
+      el("strong", { text: h.name + " may ask before using AIKB" }),
+      el("p", { cls: "muted", text: "Permission in " + rule.file + ". " + permissionScope }),
+      permissionNote(rule),
+      el("pre", { cls: "code-out", text: rule.text }),
+      el("div", { cls: "btn-row" }, rule.state === "off" ? button("Stop asking for AIKB", () => set(true), "go") : null,
+        rule.removable ? button("Ask again", () => set(false)) : null, copyButton(rule.text, "Copy the line")));
+  }
+
   function harnessAccess(h) {
-    const g = (((STATE && STATE.workspace) || {}).grants || {})[h.id] || {};
-    if (g.mode && g.mode !== "none" && (g.domains || []).length) return null;
-    return el("div", { cls: "banner warn harness-access" },
-      el("span", { text: h.name + " cannot read your memories or notes yet." }),
-      el("button", { cls: "btn sm go", type: "button", "aria-label": "Choose what it may see: " + h.name, on: () => {
-        const box = document.querySelector('#who-sees [data-assistant="' + CSS.escape(h.id) + '"]');
-        if (!box) return;
-        box.scrollIntoView({ block: "center" });
-        box.querySelector("select").focus({ preventScroll: true });
-      } }, "Choose what it may see"));
+    const grant = assistantWorkspace().grants?.[h.id] || {};
+    const empty = !hasAccess(grant);
+    const box = accessBox(h.id);
+    let open = accessDrafts.has(h.id) || (accessOpen.get(h.id) ?? empty);
+    const details = el("details", { cls: "card-details harness-access", open, "data-no-access": empty ? "yes" : null },
+      el("summary", { text: "What it may see: " + accessBadge(grant) }),
+      empty ? el("p", { cls: "banner warn", text: h.name + " cannot read your memories or notes yet." }) : null,
+      box);
+    details.addEventListener("toggle", () => {
+      if (!details.isConnected || open === details.open) return;
+      open = details.open;
+      accessOpen.set(h.id, open);
+    });
+    return details;
+  }
+
+  function openFirstAccess() {
+    const details = document.querySelector('#harnesses [data-no-access="yes"]');
+    if (!details) return;
+    accessOpen.set(details.querySelector("[data-assistant]").dataset.assistant, true);
+    details.open = true;
+    details.scrollIntoView({ block: "start" });
+    details.querySelector("select").focus({ preventScroll: true });
   }
 
   function harnessRow(h) {
@@ -3137,20 +4821,43 @@
     const button = (text, on, cls) => el("button", { cls: "btn sm " + (cls || ""), type: "button", "aria-label": text + " " + h.name, on }, text);
     const on = h.state === "connected";
     const open = harnessOpen && harnessOpen.id === h.id;
+    const line = h.line && harnessLine(h, button);
+    const permission = on && harnessPermission(h, button);
+    const finish = on && hasAccess(assistantWorkspace().grants?.[h.id] || {})
+      && h.permission?.state === "off" && h.line?.state === "missing";
+    const finishSetup = () => harnessDo(async () => {
+      const api = recordApi(), place = harnessPlace || null, failures = [];
+      await setupStep(() => api.harness_permission({ id: h.id, enable: true }, h.permission.token, place),
+        "AIKB could not save its permission.", failures);
+      await setupStep(() => api.harness_line(h.id, true, place), "AIKB could not add its instruction line.", failures);
+      return { status: "ok", partial: failures.length > 0,
+        message: [h.name + " is connected. Restart it to finish.", ...failures].join(" ") };
+    }, h.id);
     return el("div", { cls: "item-box", "data-harness": h.id },
       el("div", { cls: "item-head" },
         el("strong", { text: h.name }),
         el("span", { cls: "pill " + kind, text: label }),
         el("span", { cls: "sp" }),
+        on && lastSearchText(h.id),
         open || !on ? null : button("Test", () => harnessDo(() => recordApi().harness_check(h.id, harnessPlace || null), h.id)),
         open || !on || !h.can_connect ? null : button("Remove", () => harnessDo(() => recordApi().harness_disconnect(h.id, harnessPlace || null), h.id), "no"),
+        !open && h.reconnect && h.can_connect ? button("Reconnect", () => openHarness(h.id)) : null,
         open || on ? null : button(h.can_connect ? "Connect" : "Show settings", () => openHarness(h.id))
       ),
+      restartBox(h.id),
+      on && !(open && harnessOffersAccess(harnessOpen)) ? harnessAccess(h) : null,
       h.old_search ? el("div", { cls: "banner warn old-search" },
         el("span", { text: "The 1.x search (" + h.old_search + ") is still connected here. It stops answering once an app has access, which looks like AIKB is broken." }),
         button("Remove it", () => harnessDo(() => recordApi().harness_remove_old(h.id, h.old_search, harnessPlace || null), h.id))) : null,
-      on ? harnessAccess(h) : null,
-      h.line ? harnessLine(h, button) : null,
+      finish ? el("div", { cls: "harness-line" },
+        button("Finish setup", finishSetup, "go"),
+        el("p", { cls: "muted", text: "Lets " + h.name + " use AIKB without asking each time, and adds one line to "
+          + h.line.file + " so it looks in AIKB when it matters." }),
+        el("details", { cls: "card-details" }, el("summary", { text: "Setup details" }), line, permission)) : line,
+      finish ? null : permission,
+      h.id === "antigravity" && on && !open ? el("div", { cls: "harness-line" },
+        el("p", { cls: "muted", text: "AIKB sets permission for the Antigravity command-line app. In the Antigravity app: Settings, Permissions, MCP tools, Add, Allow, and paste aikb/*" }),
+        copyButton("aikb/*", "Copy aikb/*")) : null,
       open ? harnessPanel(harnessOpen) : null
     );
   }
@@ -3158,7 +4865,7 @@
   function drawHarnesses() {
     const card = el("div", { cls: "card", id: "harnesses" },
       el("h2", { text: "Apps on this computer" }),
-      el("p", { cls: "muted", text: "Connect the apps your assistants run in. Connecting gives no access: you choose that below." })
+      el("p", { cls: "muted", text: "Connect the apps your assistants run in, and choose what each one may see." })
     );
     if ((harnessPlaces || []).length) {
       const pick = el("select", { id: "harness-place", cls: "field-select", "aria-label": "Where the apps are" });
@@ -3168,8 +4875,7 @@
       pick.addEventListener("change", () => {
         harnessPlace = pick.value;
         harnesses = harnessOpen = guides = null;
-        $("harnesses").replaceWith(drawHarnesses());
-        $("old-guides").replaceWith(drawGuides());
+        redrawHarnesses(true);
         $("harness-place").focus();
         loadHarnesses();
       });
@@ -3182,6 +4888,12 @@
     }
     if (harnessTrouble) card.appendChild(el("div", { cls: "banner warn", text: harnessTrouble }));
     const here = harnesses.filter(h => h.state !== "not_found");
+    const asking = here.filter(h => h.state === "connected" && h.permission && h.permission.state === "off");
+    if (asking.length > 1) card.appendChild(el("div", { cls: "btn-row" }, el("button", {
+      cls: "btn sm", type: "button",
+      on: () => harnessDo(() => recordApi().harness_permission(
+        asking.map(h => ({ id: h.id, token: h.permission.token || null })), null, harnessPlace || null)),
+    }, "Stop asking for AIKB in all connected apps")));
     for (const h of here) card.appendChild(harnessRow(h));
     if (!here.length && !harnessTrouble) put(card, el("p", { text: "AIKB found no assistant apps " + (harnessPlace ? "there" : "on this computer") + " yet. Install one, such as Claude Code or Codex, and look again." }),
       el("div", { cls: "btn-row" }, el("button", { cls: "btn sm", id: "harness-again", type: "button", on: async () => {
@@ -3219,6 +4931,7 @@
       missing.length ? el("h3", { text: "Apps AIKB knows but did not find" }) : null,
       ...missing.map(harnessRow)
     ));
+    put(card, accessHelp(true));
     return card;
   }
 
@@ -3229,9 +4942,10 @@
   const toldRetries = new Set();
 
   async function openTold(id) {
+    const navigation = navigationVersion;
     const place = harnessPlace || null;
     const [list, app] = await Promise.all([recordApi().told_apps(place), id ? recordApi().told_look(id, place) : null]);
-    if (view !== "bot") return;
+    if (navigation !== navigationVersion || view !== "bot") return;
     const bad = [list, app].find(r => r && r.status !== "ok");
     if (bad) return showToast(bad.message, "err");
     told = { ...list, now: id, app };
@@ -3244,9 +4958,10 @@
     const retryKey = JSON.stringify([harnessPlace || null, which]);
     const box = el("textarea", { cls: "field-textarea", id: "told-words", "aria-label": label });
     box.value = toldDrafts.has(which) ? toldDrafts.get(which) : saved;
-    const left = el("span", { cls: "muted" }), save = el("button", { cls: "btn sm go", type: "button", on: async () => {
+    const left = el("span", { cls: "muted" });
+    const save = actionBtn("Save", "", async () => {
       if (busy) return;
-      busy = true;
+      startAction();
       try {
         const res = await recordApi().told_save(which, box.value, harnessPlace || null);
         showToast(res.message, res.status !== "ok" ? "err" : res.part ? "warn" : "ok");
@@ -3254,13 +4969,15 @@
         toldDrafts.delete(which);
         if (res.part) toldRetries.add(retryKey); else toldRetries.delete(retryKey);
         await openTold(which);
+        loadRestart();  // not awaited: a click must not wait for it
       } finally {
-        busy = false;
+        release();
       }
-    } }, "Save");
+    }, "sm go", null, () => box.value.length <= told.most &&
+      (box.value !== saved || needsSave || toldRetries.has(retryKey)));
     const count = () => {
       left.textContent = box.value.length + " of " + told.most + " letters";
-      save.disabled = box.value.length > told.most || (box.value === saved && !needsSave && !toldRetries.has(retryKey));
+      updateAvailability(save);
       if (box.value === saved) toldDrafts.delete(which); else toldDrafts.set(which, box.value);
     };
     box.addEventListener("input", count);
@@ -3335,10 +5052,190 @@
     ];
   }
 
+  function assistantWorkspace() {
+    return STATE?.workspace || {};
+  }
+
+  function accessKey(mode = "none", domains = []) {
+    return mode + "\0" + [...domains].sort().join("\0");
+  }
+
+  function hasAccess(grant) {
+    return Boolean(grant.mode && grant.mode !== "none" && grant.domains?.length);
+  }
+
+  function accessBadge(grant) {
+    if (!grant.mode || grant.mode === "none") return "No access";
+    const mode = grant.mode === "read-only" ? "Read only" : "Read and suggest";
+    return mode + (grant.domains?.length ? " (" + grant.domains.map(domainLabel).join(", ") + ")" : " (nothing chosen)");
+  }
+
+  function accessFields(aid, selection, onChange) {
+    const friendly = assistantName(aid);
+    const domains = assistantWorkspace().available_domains || ["personal", "work"];
+    const sel = el("select", { cls: "field-select", "aria-label": friendly + " access mode" });
+    for (const [val, label] of [
+      ["none", "No access"],
+      ["read-only", "Read only"],
+      ["read-write", "Read and suggest"],
+    ]) {
+      const opt = new Option(label, val);
+      if (selection.mode === val) opt.selected = true;
+      sel.add(opt);
+    }
+
+    const scopeChecks = domains.map(d => {
+      const cb = el("input", { type: "checkbox", checked: (selection.domains || []).includes(d) });
+      const lbl = el("label", { cls: "check-inline" }, cb, domainLabel(d));
+      return { domain: d, cb, lbl };
+    });
+
+    const allBtn = el("button", { cls: "btn sm", type: "button", on: () => {
+      const every = scopeChecks.every(x => x.cb.checked);
+      for (const x of scopeChecks) x.cb.checked = !every;
+      changed();
+    } });
+
+    const mode = () => sel.value;
+    const chosen = () => scopeChecks.filter(x => x.cb.checked).map(x => x.domain);
+    function update() {
+      for (const x of scopeChecks) x.lbl.hidden = sel.value === "none";
+      allBtn.hidden = sel.value === "none" || scopeChecks.length < 2;
+      allBtn.textContent = scopeChecks.every(x => x.cb.checked) ? "Clear all" : "Select all";
+      allBtn.setAttribute("aria-label", allBtn.textContent + " for " + friendly);
+    }
+    const changed = () => { update(); onChange(); };
+    sel.addEventListener("change", changed);
+    for (const x of scopeChecks) x.cb.addEventListener("change", changed);
+    update();
+    return { mode, chosen, fields: [sel, ...scopeChecks.map(x => x.lbl), allBtn] };
+  }
+
+  function lastSearchText(aid) {
+    const last = Object.hasOwn(records.last_used || {}, aid) ? records.last_used[aid] : null;
+    return last && el("span", { cls: "muted last-search", text: "Last search: " + shortDate(last.at) + (last.found ? "" : ", nothing found") });
+  }
+
+  function accessBox(aid) {
+    const g = assistantWorkspace().grants?.[aid] || {};
+    const friendly = assistantName(aid);
+    const isConnected = g.mode && g.mode !== "none";
+    const origMode = g.mode || "none";
+    const was = accessKey(origMode, g.domains);
+    if ((accessDrafts.get(aid) || { was }).was !== was) accessDrafts.delete(aid);  // the access was changed elsewhere since
+    const draft = accessDrafts.get(aid);
+
+    const access = accessFields(aid, draft || { ...g, mode: origMode }, updateSaveVisibility);
+    const saveBtn = el("button", {
+      cls: "btn sm go",
+      type: "button",
+      hidden: true,
+      on: async () => {
+        const res = await recordApi().set_assistant_access(aid, access.mode(), access.chosen(), g.projects ?? null);
+        if (res.status !== "ok") {
+          showToast(res.reason || res.message || "The access was not changed. Try again.", "warn");
+          return;
+        }
+        accessDrafts.delete(aid);
+        showToast("Updated access for " + friendly + ".", "ok");
+        await refreshOverview(false);
+      },
+    }, "Save access");
+
+    const autoSave = g.mode === "read-write" ? drawAutoSave(aid, g) : null;
+    function updateSaveVisibility() {
+      if (autoSave) autoSave.hidden = access.mode() !== "read-write";
+      const domains = access.chosen();
+      const changed = accessKey(access.mode(), domains) !== was;
+      saveBtn.hidden = !changed;
+      if (changed) accessDrafts.set(aid, { was, mode: access.mode(), domains });
+      else accessDrafts.delete(aid);
+    }
+    updateSaveVisibility();
+
+    const box = el("div", { cls: "item-box", "data-assistant": aid },
+      el("div", { cls: "item-head" },
+        el("strong", { text: friendly }),
+        el("span", { cls: "pill " + (!hasAccess(g) ? "warn" : "ok"), text: accessBadge(g) }),
+        el("span", { cls: "sp" }),
+        lastSearchText(aid)
+      ),
+      el("div", { cls: "btn-row" },
+        ...access.fields,
+        saveBtn,
+        isConnected ? el("button", {
+          cls: "btn sm no",
+          type: "button",
+          on: async () => {
+            const res = await recordApi().disconnect_assistant(aid);
+            accessDrafts.delete(aid);
+            showToast(res.disclosure || ("Removed access for " + friendly + "."), "warn");
+            await refreshOverview(false);
+          },
+        }, "Remove access") : null
+      )
+    );
+    if (autoSave) box.append(autoSave);
+    if (isConnected && mailboxes.available) box.append(drawMailbox(aid, friendly, g), drawMeldSwitch(aid, friendly, g));
+    return box;
+  }
+
+  function assistantGroups() {
+    const connected = connectedApps();
+    const grants = assistantWorkspace().grants || {};
+    const builtIn = STATE?.harness_names || {};
+    const ids = [...new Set([...Object.keys(grants), ...connected, ...Object.keys(builtIn), ...Object.keys(records.last_used || {})])].sort();
+    const inUse = ids.filter(aid => connected.includes(aid) || (grants[aid]?.mode && grants[aid].mode !== "none")
+      || Object.hasOwn(records.last_used || {}, aid) || !Object.hasOwn(builtIn, aid));
+    return { connected, inUse, unused: ids.filter(aid => !inUse.includes(aid)) };
+  }
+
+  function drawOtherAssistants() {
+    const { connected, inUse, unused } = assistantGroups();
+    const editing = harnessOffersAccess(harnessOpen) ? harnessOpen.id : "";
+    const other = inUse.filter(aid => !connected.includes(aid) && aid !== editing);
+    const unconnected = unused.filter(aid => aid !== editing);
+    const problem = assistantWorkspace().grant_problem;
+    const card = el("div", { cls: "card", id: "who-sees", "data-connected": connected.join(" "), "data-editing": editing,
+      hidden: !other.length && !unconnected.length && !problem },
+      el("h2", { text: "Other assistants" }),
+      problem ? el("div", { cls: "banner warn", text: problem }) : null,
+      ...other.map(accessBox));
+    if (unconnected.length) {
+      const details = el("details", { id: "other-assistants", cls: "card-details", open: otherAssistants },
+        el("summary", { text: "Assistants that are not connected" }),
+        el("p", { cls: "muted", text: "For an app that you connected by hand. A choice here has no effect until the app is connected." }),
+        ...unconnected.map(accessBox));
+      details.addEventListener("toggle", () => { if (details.isConnected) otherAssistants = details.open; });
+      card.appendChild(details);
+    }
+    put(card, accessHelp(false));
+    return card;
+  }
+
+  function accessHelp(inApps) {
+    if (!mailboxes.available) return null;
+    const withSwitches = Object.entries(assistantWorkspace().grants || {})
+      .filter(([, grant]) => grant.mode && grant.mode !== "none");
+    const here = connectedApps();
+    if (!withSwitches.length || inApps !== withSwitches.some(([aid]) => here.includes(aid))) return null;
+    return el("details", { cls: "card-details" },
+      el("summary", { text: "What do Messages and Mind Meld do?" }),
+      el("p", { cls: "muted", text: "With messages on, an assistant can read its own mailbox and the shared one, and write to other assistants and to you. A message can mention anything its sender knows, so an assistant may learn things here that its access above leaves out. Restart the assistant after you change this." }),
+      el("p", { cls: "muted", text: "With Mind Meld on, an assistant sees which assistants have a session open, and reads their progress reports from the scopes it can read. With Read and suggest it also writes reports itself. These are saved without asking you, and are kept apart from your memories." }),
+      el("p", { cls: "muted", text: "With See what other sessions are doing on, an assistant can also read the last request, the last answer and the names of changed files from Claude Code and Codex sessions on this computer. It is off until you allow it." }));
+  }
+
+  function updateTestAssistants(select, card) {
+    const { inUse } = assistantGroups();
+    const previous = select.value;
+    select.replaceChildren(...inUse.map(aid => new Option(assistantName(aid), aid)));
+    if (inUse.includes(previous)) select.value = previous;
+    card.hidden = !inUse.length;
+  }
+
   function drawAssistants() {
-    const ws = (STATE && STATE.workspace) || {};
-    const grants = ws.grants || {};
-    const domains = ws.available_domains || ["personal", "work"];
+    const ws = assistantWorkspace();
 
     const top = el("div", { cls: "top" },
       el("h1", { text: "Assistants" }),
@@ -3358,153 +5255,10 @@
 
     const page = el("div", { cls: "page" }, ...(guidesFirst ? [drawGuides(), drawHarnesses()] : [drawHarnesses(), drawGuides()]));
 
-    // What each assistant may see
-    const connected = connectedApps();
-    const grantsCard = el("div", { cls: "card", id: "who-sees", "data-connected": connected.join(" ") },
-      el("h2", { text: "What each assistant can see" }),
-      el("p", {
-        cls: "muted",
-        text: "Every assistant starts with no access. Removing access stops AIKB search immediately while keeping your files intact.",
-      })
-    );
-    if (ws.grant_problem) {
-      grantsCard.appendChild(el("div", { cls: "banner warn", text: ws.grant_problem }));
-    }
-
-    // Only the ones in use. An app that is merely known would look like one that was found.
-    const builtIn = (STATE && STATE.harness_names) || {};
-    const assistantIds = [...new Set([...Object.keys(grants), ...connected, ...Object.keys(builtIn)])].sort();
-    const inUse = aid => connected.includes(aid) || (grants[aid] && grants[aid].mode && grants[aid].mode !== "none") || Object.hasOwn(records.last_used || {}, aid) || !Object.hasOwn(builtIn, aid);
-    const others = el("details", { id: "other-assistants", cls: "card-details", open: otherAssistants }, el("summary", { text: "Assistants that are not connected" }),
-      el("p", { cls: "muted", text: "For an app that you connected by hand. A choice here has no effect until the app is connected." }));
-    others.addEventListener("toggle", () => { if (others.isConnected) otherAssistants = others.open; });
-    if (!assistantIds.some(inUse)) grantsCard.appendChild(el("p", { id: "none-connected", hidden: !harnesses, text: "No assistant is connected yet. Connect an app above, then choose here what it may see." }));
-    for (const aid of assistantIds) {
-      const g = grants[aid] || {};
-      const friendly = assistantName(aid);
-      const isConnected = g.mode && g.mode !== "none";
-      const origMode = g.mode || "none";
-      const origDomainsKey = [...(g.domains || [])].sort().join("\0");
-      const was = origMode + "\0" + origDomainsKey;
-      if ((accessDrafts.get(aid) || { was }).was !== was) accessDrafts.delete(aid);  // the access was changed elsewhere since
-      const draft = accessDrafts.get(aid);
-
-      const sel = el("select", { cls: "field-select", "aria-label": friendly + " access mode" });
-      for (const [val, label] of [
-        ["none", "No access"],
-        ["read-only", "Read only"],
-        ["read-write", "Read and suggest"],
-      ]) {
-        const opt = new Option(label, val);
-        if ((draft || { mode: origMode }).mode === val) opt.selected = true;
-        sel.add(opt);
-      }
-
-      const scopeChecks = domains.map(d => {
-        const cb = el("input", { type: "checkbox", checked: ((draft || g).domains || []).includes(d) });
-        const lbl = el("label", { cls: "check-inline" }, cb, domainLabel(d));
-        return { domain: d, cb, lbl };
-      });
-
-      const lastSearch = Object.hasOwn(records.last_used || {}, aid) ? records.last_used[aid] : null;
-      const saveBtn = el("button", {
-        cls: "btn sm go",
-        type: "button",
-        hidden: true,
-        on: async () => {
-          const chosen = scopeChecks.filter(x => x.cb.checked).map(x => x.domain);
-          const res = await recordApi().set_assistant_access(aid, sel.value, chosen, g.projects ?? null);
-          if (res.status !== "ok") {
-            showToast(res.reason || res.message || "The access was not changed. Try again.", "warn");
-            return;
-          }
-          accessDrafts.delete(aid);
-          showToast("Updated access for " + friendly + ".", "ok");
-          await refreshOverview(false);
-        },
-      }, "Save access");
-
-      const allBtn = el("button", { cls: "btn sm", type: "button", on: () => {
-        const every = scopeChecks.every(x => x.cb.checked);
-        for (const x of scopeChecks) x.cb.checked = !every;
-        updateSaveVisibility();
-      } });
-
-      const autoSave = g.mode === "read-write" ? drawAutoSave(aid, g) : null;
-      function updateSaveVisibility() {
-        if (autoSave) autoSave.hidden = sel.value !== "read-write";
-        for (const x of scopeChecks) x.lbl.hidden = sel.value === "none";
-        allBtn.hidden = sel.value === "none" || scopeChecks.length < 2;
-        allBtn.textContent = scopeChecks.every(x => x.cb.checked) ? "Clear all" : "Select all";
-        allBtn.setAttribute("aria-label", allBtn.textContent + " for " + friendly);
-        const chosenKey = scopeChecks.filter(x => x.cb.checked).map(x => x.domain).sort().join("\0");
-        const changed = sel.value !== origMode || chosenKey !== origDomainsKey;
-        saveBtn.hidden = !changed;
-        if (changed) accessDrafts.set(aid, { was, mode: sel.value, domains: scopeChecks.filter(x => x.cb.checked).map(x => x.domain) });
-        else accessDrafts.delete(aid);
-      }
-
-      sel.addEventListener("change", updateSaveVisibility);
-      for (const x of scopeChecks) x.cb.addEventListener("change", updateSaveVisibility);
-      updateSaveVisibility();
-
-      const badgeText = !isConnected
-        ? "No access"
-        : (g.mode === "read-only" ? "Read only" : "Read and suggest") +
-          ((g.domains || []).length ? " (" + g.domains.map(domainLabel).join(", ") + ")" : " (nothing chosen)");
-
-      const box = el("div", { cls: "item-box", "data-assistant": aid },
-        el("div", { cls: "item-head" },
-          el("strong", { text: friendly }),
-          el("span", { cls: "pill " + (!isConnected || !(g.domains || []).length ? "warn" : "ok"), text: badgeText }),
-          el("span", { cls: "sp" }),
-          lastSearch ? el("span", { cls: "muted last-search", text: "Last search: " + shortDate(lastSearch.at) + (lastSearch.found ? "" : ", nothing found") }) : null
-        ),
-        el("div", { cls: "btn-row" },
-          sel,
-          ...scopeChecks.map(x => x.lbl),
-          allBtn,
-          saveBtn,
-          isConnected ? el("button", {
-            cls: "btn sm no",
-            type: "button",
-            on: async () => {
-              const res = await recordApi().disconnect_assistant(aid);
-              accessDrafts.delete(aid);
-              showToast(res.disclosure || ("Removed access for " + friendly + "."), "warn");
-              await refreshOverview(false);
-            },
-          }, "Remove access") : null
-        )
-      );
-      if (autoSave) box.append(autoSave);
-      if (isConnected && mailboxes.available) box.append(drawMailbox(aid, friendly, g), drawMeldSwitch(aid, friendly, g));
-      (inUse(aid) ? grantsCard : others).appendChild(box);
-    }
-    if (assistantIds.some(aid => !inUse(aid))) grantsCard.appendChild(others);
-    page.appendChild(grantsCard);
-
-    if (mailboxes.available && assistantIds.some(aid => grants[aid] && grants[aid].mode && grants[aid].mode !== "none")) {
-      grantsCard.appendChild(el("p", {
-        cls: "muted",
-        text: "With messages on, an assistant can read its own mailbox and the shared one, and write to other assistants and to you. A message can mention anything its sender knows, so an assistant may learn things here that its access above leaves out. Restart the assistant after you change this.",
-      }));
-      grantsCard.appendChild(el("p", {
-        cls: "muted",
-        text: "With Mind Meld on, an assistant sees which assistants have a session open, and reads their progress reports from the scopes it can read. With Read and suggest it also writes reports itself. These are saved without asking you, and are kept apart from your memories.",
-      }));
-      grantsCard.appendChild(el("p", {
-        cls: "muted",
-        text: "With See what other sessions are doing on, an assistant can also read the last request, the last answer and the names of changed files from Claude Code and Codex sessions on this computer. It is off until you allow it.",
-      }));
-    }
+    page.appendChild(drawOtherAssistants());
 
     // Try a search as an assistant
     const testAidSel = el("select", { id: "test-assistant", cls: "field-select", "aria-label": "Assistant to test" });
-    const testable = assistantIds.filter(inUse);
-    for (const aid of testable) {
-      testAidSel.add(new Option(assistantName(aid), aid));
-    }
     const testQueryInput = el("input", {
       id: "test-query",
       cls: "field-input",
@@ -3516,7 +5270,7 @@
     testQueryInput.addEventListener("input", () => { testQuery = testQueryInput.value; });
     const outPre = el("pre", { id: "mcp-test-output", cls: "code-out", text: mcpOutput });
 
-    if (testable.length) page.appendChild(el("div", { cls: "card" },
+    const testCard = el("div", { cls: "card", id: "assistant-test" },
       el("h2", { text: "Check what an assistant can see" }),
       el("p", { cls: "muted", text: "Run a real search using that assistant's current grant." }),
       el("div", { cls: "field-grid" },
@@ -3547,7 +5301,11 @@
         }, "Show this assistant's access")
       ),
       outPre
-    ));
+    );
+    updateTestAssistants(testAidSel, testCard);
+    const previousAssistant = $("test-assistant")?.value;
+    if ([...testAidSel.options].some(option => option.value === previousAssistant)) testAidSel.value = previousAssistant;
+    page.appendChild(testCard);
 
     return [top, el("div", { cls: "body" }, page)];
   }
@@ -3979,6 +5737,59 @@
   // View: Settings (ONLY what works today)
   // --------------------------------------------------------------------------
 
+  let folderRestart = null;
+
+  async function changeFolder() {
+    const move = el("input", {type: "radio", name: "folder-choice", checked: true});
+    const use = el("input", {type: "radio", name: "folder-choice"});
+    const choices = el("div", {},
+      el("p", {}, el("label", {}, move, " Move my AIKB to another place")),
+      el("p", {}, el("label", {}, use, " Use a different AIKB folder")));
+    $("record-dialog-text").before(choices);
+    try {
+      if (!await recordConfirm("Change your AIKB folder", "To move your AIKB, pick the folder it should go inside. AIKB keeps its name.", "Choose folder…")) return;
+    } finally {
+      choices.remove();
+    }
+    const preview = await recordApi().folder_prepare(move.checked ? "move" : "use");
+    if (preview.status !== "ready") {
+      if (preview.status !== "cancelled") showToast(preview.message, "err");
+      return;
+    }
+    const label = move.checked ? "Move it" : "Use this folder";
+    if (!await recordConfirm("Check the folder", preview.text, label)) {
+      await recordApi().folder_cancel(preview.change_id);
+      return;
+    }
+    showToast("Changing your AIKB folder…");
+    clearTimeout(toastTimer);  // it stays until the move ends
+    let result;
+    try {
+      result = await recordApi().folder_run(preview.change_id);
+    } finally {
+      toastEl.hidden = true;
+    }
+    if (result.status !== "ok") {
+      showToast(result.message, "err");
+      return;
+    }
+    folderRestart = result;
+    draw();
+    $("close-aikb").focus();
+  }
+
+  function folderCard() {
+    return el("div", {cls: "card", id: "your-aikb-folder", tabIndex: -1},
+      el("h2", {text: "Your AIKB folder"}),
+      el("p", {cls: "kv-val", text: STATE?.workspace?.workspace_dir || ""}),
+      el("div", {cls: "btn-row"},
+        el("button", {cls: "btn", type: "button", on: async () => {
+          const result = await recordApi().folder_show();
+          if (result.status !== "ok") showToast(result.message, "err");
+        }}, "Show folder"),
+        el("button", {cls: "btn", type: "button", id: "change-folder", on: changeFolder}, "Change…")));
+  }
+
   function drawSettings() {
     const prefs = (STATE && STATE.prefs) || {};
     const currentTheme = prefs.theme || document.documentElement.dataset.theme || "dark";
@@ -4073,6 +5884,7 @@
     };
 
     const page = el("div", { cls: "page" },
+      folderCard(),
       el("div", { cls: "card" },
         el("h2", { text: "Preferences" }),
         el("div", { cls: "setting-row" },
@@ -4085,10 +5897,11 @@
         el("div", { cls: "setting-row" },
           el("div", { cls: "setting-info" },
             el("div", { cls: "setting-title", text: "Single-key shortcuts" }),
-            el("div", { cls: "setting-desc", text: "Use A, E, R, L, J, K, Z, and / outside text fields." })
+            el("div", { cls: "setting-desc", text: "Let a letter or sign on its own do something outside text fields." })
           ),
           el("label", { cls: "check-inline" }, shortcutCheck, singleKeyShortcuts ? "On" : "Off")
         ),
+        shortcutSettings(),
         el("div", { cls: "setting-row" },
           el("div", { cls: "setting-info" },
             el("div", { cls: "setting-title", text: "Search by meaning" }),
@@ -4099,7 +5912,8 @@
         el("div", { cls: "setting-row" },
           el("div", { cls: "setting-info" },
             el("div", { cls: "setting-title", text: "Look for new versions" }),
-            el("div", { cls: "setting-desc", text: "AIKB tells you when one is out. It never installs anything by itself." })
+            el("div", { cls: "setting-desc" }, "AIKB tells you when one is out. ",
+              updateWordingNode("span", "", "It never installs anything by itself."))
           ),
           el("div", {}, updateSel)
         ),
@@ -4158,12 +5972,6 @@
       if (res.status !== "ok") showToast(res.message, "err");
     } }, "Show the file");
 
-    const newer = el("p", { cls: "muted", id: "updates-answer", role: "status", "aria-live": "polite", text: newerVersion ? "AIKB " + newerVersion + " is out." : "" });
-    const getNew = el("button", { cls: "btn go", type: "button", id: "updates-open", hidden: !newerVersion, on: async () => {
-      const res = await recordApi().updates_open();
-      if (res.status !== "ok") newer.textContent = res.message;
-    } }, "Open the download page");
-
     const feedback = (kind, label) => el("button", { cls: "btn", type: "button", on: async () => {
       const res = await recordApi().feedback_open(kind);
       if (res.status !== "ok") showToast(res.message, "err");
@@ -4174,7 +5982,12 @@
         el("h2", { text: "Your AIKB" }),
         el("div", { cls: "kv-list" },
           el("div", { cls: "kv-key", text: "Folder" }),
-          el("div", { cls: "kv-val", text: ws.workspace_dir || "" }),
+          el("div", { cls: "kv-val" }, ws.workspace_dir || "", " ",
+            el("a", {href: "#your-aikb-folder", on: e => {
+              e.preventDefault();
+              goView("set");
+              $("your-aikb-folder")?.focus();
+            }}, "Folder settings")),
           el("div", { cls: "kv-key", text: "Its ID" }),
           el("div", { cls: "kv-val", text: ws.workspace_id || "" }),
           el("div", { cls: "kv-key", text: "Memories" }),
@@ -4186,19 +5999,7 @@
           el("div", { cls: "kv-key", text: "Version" }),
           el("div", { cls: "kv-val", text: (STATE && STATE.version) || "" })
         ),
-        el("div", { cls: "btn-row" }, el("button", { cls: "btn", type: "button", id: "updates-look", on: async (e) => {
-          const button = e.currentTarget;
-          button.disabled = true;
-          newer.textContent = "Asking GitHub…";
-          getNew.hidden = true;
-          const res = await recordApi().updates_look().catch(() => ({ message: "AIKB could not check. Try again." }));
-          newer.textContent = res.message;
-          getNew.hidden = res.status !== "new" && !(newerVersion && res.status !== "current");
-          if (res.status === "new" || res.status === "current") { updateAsk++; setNewer(res.version || ""); }
-          button.disabled = false;
-          button.focus();
-        } }, "Check for a newer version"), getNew),
-        newer
+        drawUpdate()
       ),
       el("div", { cls: "card" },
         el("h2", { text: "Send feedback" }),
@@ -4231,9 +6032,11 @@
         el("h2", { text: "Keyboard shortcuts" }),
         el("div", { cls: "kv-list" },
           el("div", { cls: "kv-key", text: "Inbox" }),
-          el("div", { cls: "kv-val", text: "A Approve · E Edit · R Reject · L Later · J Next · K Previous · Z Undo" }),
+          el("div", { cls: "kv-val", text: keyList(["approve", "edit", "reject", "later", "next", "prev", "undo"]) }),
           el("div", { cls: "kv-key", text: "Memories" }),
-          el("div", { cls: "kv-val", text: "/ Search · J/K Move · Enter Open · E Edit · Esc Back · " + SAVE_KEYS + " Save" })
+          el("div", { cls: "kv-val", text: keyList(["search", "next", "prev", "open", "add", "edit", "labels"]) + " · Esc Back · " + SAVE_KEYS + " Save" }),
+          el("div", { cls: "kv-key", text: "Everywhere" }),
+          el("div", { cls: "kv-val", text: keyList(["back", "forward"]) + ". Choose your own keys in Settings." })
         )
       )
     );
@@ -4262,14 +6065,13 @@
     clearMessageSelection();
   }
 
-  async function changeMessages(action, all = false) {
+  async function changeMessages(action, ids) {
     if (busy) return;
     const api = recordApi();
     const box = msgBox;
-    const ids = all ? null : [...msgSelected.rows.keys()];
     const count = ids === null ? msgList.total : ids.length;
     if (!count) return;
-    busy = true;
+    startAction();
     try {
       if (action === "delete" && !await recordConfirm(
         "Remove for good?",
@@ -4292,7 +6094,7 @@
     } catch (_) {
       showToast("Could not change messages.", "err");
     } finally {
-      busy = false;
+      release();
     }
   }
 
@@ -4322,6 +6124,7 @@
       const boxKeys = msgMeta.boxes.map(b => b.key);
       if (!msgBox || !boxKeys.includes(msgBox)) {
         changeMessageBox(boxKeys.includes("owner") ? "owner" : (boxKeys[0] || "broadcast"));
+        if (view === "msg") rememberLocation(false, true);
       }
       const loaded = msgList.items.length;
       const limit = append ? loaded + 100 : msgSelected ? Math.max(100, loaded) : 100;
@@ -4378,13 +6181,13 @@
       subjEl.focus();
       return;
     }
-    busy = true;
+    startAction();
     try {
       let res = await recordApi().messages_send(toVal, subject, body, false);
       if (res && res.status === "confirm") {
         const ok = await recordConfirm(
           "Review before sending",
-          (res.reasons || [res.message]).join("\n"),
+          (res.reasons || [res.message]).map(recordReason).join("\n"),
           "Send"
         );
         if (!ok) return;
@@ -4402,21 +6205,20 @@
     } catch (_) {
       showToast("Could not send message.", "err");
     } finally {
-      busy = false;
+      release();
     }
   }
 
-  async function archiveOpenMessage() {
-    if (!openMsg || openMsg.archived || busy) return;
-    busy = true;
-    const target = openMsg;
+  async function archiveMessage(target) {
+    if (!target || target.archived || busy) return;
+    startAction();
     try {
       const res = await recordApi().messages_archive(target.box, target.id);
       if (!res || res.status !== "ok") {
         showToast((res && res.message) || "Could not archive message.", "err");
         return;
       }
-      openMsg = null;
+      if (openMsg === target) openMsg = null;
       const undoToken = res.undo_token;
       showToast("Message archived.", "ok", undefined, undoToken ? {
         label: "Undo",
@@ -4426,14 +6228,14 @@
     } catch (_) {
       showToast("Could not archive message.", "err");
     } finally {
-      busy = false;
+      release();
     }
   }
 
   async function undoArchiveMessage(token) {
     if (!token) return;
     while (busy) await new Promise(r => setTimeout(r, 50));  // the list may still be loading: the click counts
-    busy = true;
+    startAction();
     try {
       const res = await recordApi().messages_unarchive(token);
       if (!res || res.status !== "ok") {
@@ -4445,7 +6247,7 @@
     } catch (_) {
       showToast("Could not restore message.", "err");
     } finally {
-      busy = false;
+      release();
     }
   }
 
@@ -4506,7 +6308,7 @@
       }, iconSvg("back"), "Messages", el("kbd", { cls: "hide", text: "Esc" })),
       el("span", { cls: "g", text: "New message" }),
       el("div", { cls: "sp" }),
-      actionBtn("Cancel", "", () => leaveEditAndRun(() => { composingMsg = false; draw("primary"); })),
+      actionBtn("Cancel", "", () => leaveEditAndRun(() => { composingMsg = false; draw("primary"); }), "", { disabled: false }),
       actionBtn("Send", SAVE_KEYS, sendNewMessage, "go")
     );
 
@@ -4570,7 +6372,7 @@
       el("div", { cls: "sp" }),
       wideToggleBtn(),
       m.from && m.from !== "Owner" ? actionBtn("Reply", "", () => replyTo(m)) : null,
-      !m.archived ? actionBtn("Archive", "", archiveOpenMessage, "", { "data-focus": "primary" }) : null
+      !m.archived ? actionBtn("Archive", "", () => archiveMessage(m), "", { "data-focus": "primary" }) : null
     );
 
     const readBox = el("div", { cls: "read" },
@@ -4613,7 +6415,7 @@
       el("div", { cls: "sp" }),
       msgMeta.available ? sort : null,
       !msgSelected && msgBox === "owner" && msgList.unread > 0
-        ? el("button", { cls: "btn", type: "button", on: () => changeMessages("read", true) }, "Mark all as read") : null,
+        ? el("button", { cls: "btn", type: "button", on: () => changeMessages("read", null) }, "Mark all as read") : null,
       msgMeta.available && !msgSelected ? el("button", {
         cls: "btn", type: "button", "data-focus": "msg-select", disabled: !msgList.total,
         on: () => { msgSelected = newSelection(); draw("msg-select-all"); },
@@ -4666,8 +6468,8 @@
     const paneChildren = [];
     const selection = msgSelected && selectionControls(msgSelected, items.filter(m => m.id).map(m => [m.id, m.id]),
       [
-        ...(msgBox === "owner" ? [["Mark read", () => changeMessages("read")], ["Mark unread", () => changeMessages("unread")]] : []),
-        msgBox === "archive" ? ["Remove for good", () => changeMessages("delete")] : ["Archive", () => changeMessages("archive")],
+        ...(msgBox === "owner" ? [["Mark read", ids => changeMessages("read", ids)], ["Mark unread", ids => changeMessages("unread", ids)]] : []),
+        msgBox === "archive" ? ["Remove for good", ids => changeMessages("delete", ids)] : ["Archive", ids => changeMessages("archive", ids)],
       ], leaveMessageSelection, () => (msgList.ids || []).map(id => [id, id]), "msg");
     if (selection) paneChildren.push(selection.bar);
     if (msgList.damaged > 0) {
@@ -4701,12 +6503,13 @@
           el("span", { cls: "row-text", text: m.summary || "(No subject)" }),
           el("small", { text: m.ts_utc ? recordDate(m.ts_utc) : "" })
         );
-        if (selection) {
-          paneChildren.push(el("div", { cls: "msg-select-row" },
-            el("label", {}, selection.checkbox(m.id, m.summary || "message")), row));
-        } else {
-          paneChildren.push(row);
-        }
+        const check = selection?.checkbox(m.id, m.summary || "message");
+        const item = check ? el("div", { cls: "msg-select-row" }, el("label", {}, check), row) : row;
+        paneChildren.push(rowActions(item, () => [
+          ["Open", () => row.click()], copyTextAction(m.body),
+          m.from && m.from !== "Owner" && ["Reply", () => replyTo(m)],
+          !m.archived ? ["Archive", () => archiveMessage(m)] : m.id && ["Remove for good", () => changeMessages("delete", [m.id])],
+        ], selection, m.id, row));
       });
       if (msgList.has_more) {
         paneChildren.push(el("div", { cls: "list-footer" },
@@ -5140,9 +6943,14 @@
     q.value = past.typed;
     q.addEventListener("input", () => {
       past.typed = q.value;
+      rememberLocation(true);
       clearTimeout(searchTimer);
       past.look++;  // what still runs belongs to the old words
-      searchTimer = setTimeout(() => { past.words = past.typed.trim(); if (view === "past" && !past.open) searchPast(); }, 450);
+      searchTimer = setTimeout(() => {
+        searchEntry = false;
+        past.words = past.typed.trim();
+        if (view === "past" && !past.open) searchPast();
+      }, 450);
     });
     const choice = (id, label, all, values, name, now, pick) => {
       const box = el("select", { id, cls: "field-select", "aria-label": label });
@@ -5199,7 +7007,19 @@
   // Navigation & Keyboard
   // --------------------------------------------------------------------------
 
+  /** Moves the mark to another row that is on the screen, without drawing thousands of rows again. */
+  function markRow(at) {
+    const row = mainEl.querySelector('button.row[data-at="' + at + '"]');
+    if (!row) return false;
+    for (const one of mainEl.querySelectorAll(".row.on")) one.classList.remove("on");
+    row.classList.add("on");
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "nearest" });
+    return true;
+  }
+
   async function step(delta) {
+    const navigation = navigationVersion;
     if (view === "inbox") {
       if (inboxSelected) return;
       const len = (records.inbox || []).length;
@@ -5215,7 +7035,7 @@
       return;
     }
     if (view === "mem") {
-      if (memorySelected) return;
+      if (memorySelected || memoryListKey !== memoryKey()) return;
       let list = records.memories || [];
       if (!list.length) return;
       if (openMemory) {
@@ -5223,6 +7043,7 @@
         const target = (idx < 0 ? 0 : idx) + delta;
         if (target >= list.length && records.next_page != null && !loadingMore) {
           await loadMemories(true, true);
+          if (navigation !== navigationVersion) return;
           list = records.memories || [];
         }
         const nextIdx = Math.max(0, Math.min(list.length - 1, target));
@@ -5239,27 +7060,30 @@
         const target = listAt + delta;
         if (target >= list.length && records.next_page != null && !loadingMore) {
           await loadMemories(true, true);
+          if (navigation !== navigationVersion) return;
           list = records.memories || [];
         }
         listAt = Math.max(0, Math.min(list.length - 1, target));
-        draw("list-row");
+        if (!markRow(listAt)) draw("list-row");
       }
       return;
     }
     if (view === "note") {
+      if (noteReview && !openNote) return;
+      if (noteList.asked !== notesKey()) return;
       if (openNote && !openNote.listed) return;  // a guide, which is not one of the rows
       let list = noteList.notes;
       if (noteAt + delta >= list.length && noteList.next != null) {
         const open = openNote;
         await loadNotes(true);
-        if (view !== "note" || openNote !== open) return;
+        if (navigation !== navigationVersion || view !== "note" || openNote !== open) return;
         list = noteList.notes;
       }
       const at = Math.max(0, Math.min(list.length - 1, noteAt + delta));
       if (!list.length || (at === noteAt && openNote)) return;
       if (openNote) return readNote(list[at], at);
       noteAt = at;
-      draw("list-row");
+      if (!markRow(at)) draw("list-row");
       return;
     }
     if (view === "msg" && !composingMsg) {
@@ -5303,7 +7127,8 @@
         mainEl.querySelector(".row.on") ||
         mainEl.querySelector('[data-focus="add-btn"]');
     }
-    node ||= mainEl.querySelector('[data-focus="' + CSS.escape(target) + '"]');
+    node ||= document.querySelector('[data-focus="' + CSS.escape(target) + '"]');
+    if (waiting.has(node)) waitingFocus = node;
     if (node && typeof node.focus === "function") {
       try {
         node.focus({ preventScroll: false });
@@ -5317,8 +7142,28 @@
   }
 
   function draw(focusTarget, keepMenu) {
+    if (folderRestart) {
+      menuEl.inert = true;
+      if (!$("close-aikb")) fill(mainEl, el("div", {cls: "body"}, el("div", {cls: "page"},
+        el("div", {cls: "card"},
+          el("h2", {text: "Your AIKB folder changed"}),
+          el("p", {text: folderRestart.path}),
+          el("p", {text: folderRestart.message}),
+          el("p", {text: "If you start AIKB or an assistant with a --workspace setting, change it there too."}),
+          el("button", {cls: "btn go", id: "close-aikb", type: "button", on: () => recordApi().folder_close()}, "Close AIKB")))));
+      return;
+    }
+    if (rowMenu) {
+      const originalBody = mainEl.firstChild;
+      deferredDraw = () => { if (mainEl.firstChild === originalBody) drawInPlace(); };
+      return;
+    }
+    if (trailAt >= 0) rememberLocation();
     syncMenuSlim();
-    if (!keepMenu) drawMenu();
+    if (!keepMenu) {
+      if (menuEl.contains(document.activeElement) && document.activeElement.matches(":focus-visible")) drawMenuInPlace();
+      else drawMenu();
+    }
     let nodes;
     if (view === "inbox") nodes = drawInbox();
     else if (view === "msg") nodes = drawMessages();
@@ -5332,7 +7177,10 @@
     else if (view === "sync") nodes = drawSync();
     else if (view === "set") nodes = drawSettings();
     else nodes = drawHelp();
-    fill(mainEl, ...nodes);
+    const restore = !focusTarget && view === "bot" && !told ? assistantFocus() : null;
+    const [top, ...contents] = nodes;
+    fill(mainEl, top, sectionHint(), ...contents);
+    if (restore) restore();
     if (focusTarget) restoreFocus(focusTarget);
   }
 
@@ -5365,12 +7213,64 @@
     if (view === "mem" && !busy) lookAtFiles();  // back from a text editor, perhaps
   });
 
+  function mouseHistory(event) {
+    if (event.button !== 3 && event.button !== 4) return;
+    event.preventDefault();
+    if (event.type === "mouseup") travelWindow(event.button === 3 ? -1 : 1);
+  }
+  window.addEventListener("mousedown", mouseHistory);
+  window.addEventListener("mouseup", mouseHistory);
+  window.addEventListener("auxclick", mouseHistory);
+
+  let wheelAt = -Infinity, wheelDistance = 0, wheelHandled = false, wheelBlocked = false;
+  window.addEventListener("wheel", event => {
+    if (!macKeys || event.ctrlKey || event.shiftKey) return;
+    const now = performance.now();
+    if (now - wheelAt > 220) {
+      wheelDistance = 0;
+      wheelHandled = wheelBlocked = false;
+    }
+    wheelAt = now;
+    if (!wheelDistance && Math.abs(event.deltaY) >= Math.abs(event.deltaX)) wheelBlocked = true;
+    if (document.querySelector("dialog[open], .row-menu") || (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) ||
+        event.composedPath().some(node => node instanceof Element && node.scrollWidth > node.clientWidth &&
+          /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowX))) wheelBlocked = true;
+    if (wheelBlocked || !event.deltaX) return;
+    event.preventDefault();
+    if (wheelHandled) return;
+    wheelDistance += event.deltaX * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? innerWidth : 1);
+    if (Math.abs(wheelDistance) < 70) return;
+    wheelHandled = true;
+    travelWindow(wheelDistance < 0 ? -1 : 1);
+  }, { passive: false });
+
+  function isReading() {
+    return Boolean(editing || adding || composingMsg || (view === "mem" && openMemory) || (view === "note" && (openNote || noteReview)) || (view === "msg" && openMsg));
+  }
+
+  /** The memory of the row with the focus, else of the marked one. Null while the list is still on its way. */
+  function rowMemory(target) {
+    if (memoryListKey !== memoryKey()) return null;
+    const id = target.closest?.(".row")?.dataset.memory;
+    return id ? records.memories.find(m => m.memory === id) : (records.memories || [])[listAt];
+  }
+
+  const typingIn = target => Boolean(target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable));
+
   window.addEventListener("keydown", e => {
+    if (folderRestart || updateRestarting) return;
     const dialog = $("record-dialog");
     if (dialog && dialog.open) return;
+    if (takingKey) return;
+    const combo = comboOf(e);
+    const action = actionOf.get(combo);
+    if ((action === "back" || action === "forward") && (typingIn(e.target) ? /^(cmd\+|alt\+arrow)/.test(combo) && !(macKeys && combo.startsWith("alt+")) : combo.length > 1 || singleKeyShortcuts)) {
+      e.preventDefault();
+      if (!e.repeat) travelWindow(action === "back" ? -1 : 1);
+      return;
+    }
 
-    const tag = e.target && e.target.tagName;
-    const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable);
+    if (e.key === "Escape" && tipTarget) { hideMenuTip(); if (menuEl.contains(e.target)) return; }
 
     if (e.key === "Escape") {
       const selection = view === "inbox" ? (savedSelected || inboxSelected)
@@ -5416,24 +7316,36 @@
       return;
     }
 
-    if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
-    if (!singleKeyShortcuts) return;
-
-    const k = e.key.toLowerCase();
-    if (view === "inbox" && inboxSelected && ["a", "e", "r", "l", "j", "k"].includes(k)) return;
-    if (k === "/" && ((view === "mem" && !openMemory && !adding) || (view === "note" && !openNote) || (view === "past" && !past.open))) {
+    if (!action || typingIn(e.target)) return;
+    if (!singleKeyShortcuts && combo.length === 1) return;
+    if (view === "inbox" && inboxSelected && action !== "undo") return;
+    // Arrows scroll a text that is open; only a list moves with them.
+    if (/^arrow/.test(combo) && (!["inbox", "mem", "note", "msg"].includes(view) || isReading() || (view === "mem" && memorySelected))) return;
+    if (combo.length > 1 && combo !== "enter") e.preventDefault();  // no page search, new window or scrolling on top of it
+    if (action === "search" && ((view === "mem" && !openMemory && !adding) || (view === "note" && !openNote) || (view === "past" && !past.open))) {
       e.preventDefault();
       const q = $("q") || $("note-q") || $("past-q");
       if (q) q.focus();
       return;
     }
-    if (k === "j") {
+    if (action === "next") {
       step(1);
-    } else if (k === "k") {
+    } else if (action === "prev") {
       step(-1);
-    } else if (k === "z" && lastUndoRevision) {
-      runUndo(lastUndoRevision);
-    } else if (k === "e") {
+    } else if (action === "undo") {
+      if (lastUndoRevision) runUndo(lastUndoRevision);
+    } else if (action === "add") {
+      if (view !== "mem" || openMemory || adding || memorySelected) return;
+      e.preventDefault();
+      startAdding();
+      addScopeValue = scopeFilter || "personal";
+      draw();
+    } else if (action === "labels") {
+      const m = view === "mem" && !adding && !editing && !memorySelected ? openMemory || rowMemory(e.target) : null;
+      if (!m || m.deleted || m.value === null) return;
+      e.preventDefault();
+      editLabels([{ memory: m.memory, expected: m.tips }]);
+    } else if (action === "edit") {
       if (view === "inbox") {
         const p = inboxRows()[inboxAt];
         if (p && !p.unreadable) {
@@ -5448,42 +7360,44 @@
         shownFact = "";
         draw();
       }
-    } else if (k === "enter" && view === "mem" && !openMemory && !adding && !memorySelected && e.target === document.body) {
-      const m = (records.memories || [])[listAt];
+    } else if (action === "open" && view === "mem" && !openMemory && !adding && !memorySelected && e.target === document.body) {
+      const m = rowMemory(e.target);
       if (m) {
         openMemory = m;
         shownFact = "";
         draw("primary");
       }
-    } else if (k === "enter" && view === "note" && !openNote && e.target === document.body) {
-      if (noteList.notes[noteAt]) readNote(noteList.notes[noteAt], noteAt);
-    } else if (k === "enter" && view === "msg" && !openMsg && !composingMsg && e.target === document.body) {
+    } else if (action === "open" && view === "note" && !openNote && !noteReview && e.target === document.body) {
+      if (noteList.asked === notesKey() && noteList.notes[noteAt]) readNote(noteList.notes[noteAt], noteAt);
+    } else if (action === "open" && view === "msg" && !openMsg && !composingMsg && e.target === document.body) {
       const m = (msgList.items || [])[msgAt];
       if (m) openMessage(m);
     } else if (view === "inbox" && !editing) {
       const p = inboxRows()[inboxAt];
       if (!p || p.unreadable) return;
-      if (k === "a") decideInbox(p, "approve");
-      else if (k === "r") decideInbox(p, "reject");
-      else if (k === "l") decideInbox(p, "later");
+      if (action === "approve") decideInbox(p, "approve");
+      else if (action === "reject") decideInbox(p, "reject");
+      else if (action === "later") decideInbox(p, "later");
     }
   });
 
   // Boot on pywebviewready
   window.addEventListener("pywebviewready", async () => {
     try {
-      await refreshOverview(false);
+      await Promise.all([refreshOverview(false), loadRestart()]);
       // Open on Inbox when something waits, on Notes when that is all there is, as after an upgrade, else on Memories
       const waits = (records.inbox || []).length > 0;
       if (!waits && !(records.memories || []).length && !records.first_steps) await loadNotes(false);
       else loadNotes(false);
       if (!chosen) view = waits ? "inbox" : !(records.memories || []).length && !(records.unfinished || []).length && noteList.total ? "note" : "mem";
       if (chosen) drawMenuInPlace();  // what the person opened stays as it is
-      else draw();
+      else { rememberLocation(); draw(); }
       lookAtFiles();
+      loadUpdateResult();
       lookForUpdate();
       setInterval(lookForUpdate, 3600000);  // AIKB stays open for days; most of these reach nobody
       watchModel();
+      watchAssistants();
     } finally {
       window.__aikbPreviewReady = true;
     }

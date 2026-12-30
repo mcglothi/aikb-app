@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 
-from aikb_app import app_settings, messages, notes_sync, record_sync
+from aikb_app import app_settings, folder_change, messages, notes_sync, platform_dirs, record_sync
 import test_record_sync
 from test_record_sync import git, PRIVATE
 
@@ -119,6 +119,26 @@ class MessageSync(test_record_sync.RecordSync):
         (self.a / BOX).rename((self.a / BOX).with_name(".codex.ndjson.dead.aside"))
         self.ok(self.a); self.ok(self.b)
         self.assertEqual(self.there(self.b), ["one"])
+
+    def test_selection_change_after_a_note_is_replaced_does_not_interrupt_sync(self):
+        self.write(self.a, "new message")
+        (self.a / "notes.md").write_text("new note\n")
+        git(self.a, "commit", "-qam", "edit note")
+        self.ok(self.a)
+        platform_dirs.remember_workspace(self.b)
+
+        def select_other(phase):
+            if phase == "after_file":
+                folder_change.choose_workspace(self.a)
+
+        token = platform_dirs.workspace_client.set("desktop")
+        try:
+            self.ok(self.b, step=select_other)
+        finally:
+            platform_dirs.workspace_client.reset(token)
+        self.assertEqual(platform_dirs.configured_workspace(), self.a.resolve())
+        self.assertEqual(self.there(self.b), ["new message"])
+        self.assertEqual(git(self.b, "status", "--porcelain"), "")
 
     def test_a_merge_given_up_takes_its_messages_back(self):
         self.write(self.a, "one"); self.round(self.a, self.b)

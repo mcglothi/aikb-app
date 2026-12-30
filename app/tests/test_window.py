@@ -149,6 +149,42 @@ class WindowBackendAndBridgeTests(unittest.TestCase):
         self.backend = Aikb2PreviewBackend(self.ws, self.root / "staging", self.root / "state")
         self.bridge = Aikb2JsBridge(self.backend)
 
+    def test_folded_note_pages_keep_folder_totals_and_skip_note_text(self):
+        from aikb_app import note_list
+
+        for name, count in (("personal", 105), ("work", 2)):
+            folder = self.ws / name
+            folder.mkdir(exist_ok=True)
+            for i in range(count):
+                (folder / f"{i:03}.md").write_text(f"# Note {i}\n{name} needle {i}")
+        with patch.object(note_list, "_text", wraps=note_list._text) as read:
+            folded = self.bridge.note_list(folded={"except": []})
+            self.assertEqual(folded["notes"], [])
+            self.assertIsNone(folded["next"])
+            self.assertEqual({f["name"]: f["count"] for f in folded["folders"]}, {"personal": 105, "work": 2})
+            read.assert_not_called()
+
+            page = self.bridge.note_list(folded=["personal"])
+            self.assertEqual([row["folder"] for row in page["notes"]], ["work", "work"])
+            self.assertEqual(read.call_count, 2)
+            self.assertIsNone(page["next"])
+
+        hit = self.bridge.note_list("personal needle 104", folded={"except": []})
+        self.assertEqual([row["path"] for row in hit["notes"]], ["personal/104.md"])
+
+    def test_window_preferences_persist_locally_per_workspace(self):
+        self.assertEqual(self.bridge.set_window_preference("notes-fold", [True, ["work"]])["status"], "ok")
+        self.assertEqual(self.bridge.set_window_preference("hide-hint:note", True)["status"], "ok")
+        self.assertEqual(self.bridge.set_window_preference("notes-fold", "bad")["status"], "error")
+        reloaded = Aikb2PreviewBackend(self.ws, self.root / "staging", self.root / "state")
+        expected = {"notes-fold": [True, ["work"]], "hide-hint:note": True}
+        self.assertEqual(reloaded.get_overview()["workspace"]["window_preferences"], expected)
+        other = self.root / "other"
+        memory_store.create_workspace(other)
+        separate = Aikb2PreviewBackend(other, self.root / "staging", self.root / "state")
+        self.assertEqual(separate.get_overview()["workspace"]["window_preferences"], {})
+        self.assertFalse((self.ws / "window-preferences.json").exists())
+
     def test_routing_format3_vs_format2(self):
         self.assertEqual(_ui_path(self.ws).name, "window.html")
 
@@ -515,6 +551,7 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         # Add an unknown assistant id to verify it stays as-is while known ids get friendly names
         cls.backend.set_assistant_access("custom-helper", "read-only", ["personal"], None)
         cls.bridge = Aikb2JsBridge(cls.backend)
+        cls.demo_updates = window_demo.DemoUpdates()
 
         static_files = {
             "/record_owner.js": ("record_owner.js", "text/javascript; charset=utf-8"),
@@ -554,6 +591,8 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
                 method = req["method"]
                 if method == "search_model_status":
                     result = {"status": "unavailable", "message": "Disabled in test."}
+                elif method in cls.demo_updates.methods:
+                    result = cls.demo_updates.answer(method)
                 elif method in window_demo.METHODS:
                     result = getattr(bridge, method)(*req["args"])
                 else:
@@ -639,19 +678,1026 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
             cls._td.cleanup()
 
     def _click_menu(self, label: str):
-        ok = self.cdp.eval(f"""(() => {{
+        ok = self._wait_for(f"""(() => {{
             const btns = [...document.querySelectorAll('#menu button.mi')];
             const b = btns.find(x => (x.querySelector('b')?.textContent || '').trim() === {json.dumps(label)});
             if (!b) return false;
             b.click();
             return true;
-        }})()""")
-        self.assertTrue(ok, f"Menu item {label!r} not found")
+        }})()""", timeout=8.0, desc=f"menu item {label!r}")
+        self.assertTrue(ok)
         self._wait_for(
             f"(document.querySelector('.top h1')?.textContent || '').trim() === {json.dumps(label)}",
             timeout=8.0,
             desc=f"view heading {label!r}",
         )
+
+    def _window_history_key(self, forward=False):
+        self.cdp.eval("""(() => {
+            const mac = /Mac/.test(navigator.platform), forward = %s;
+            document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+                key: mac ? (forward ? ']' : '[') : (forward ? 'ArrowRight' : 'ArrowLeft'),
+                metaKey: mac, altKey: !mac, bubbles: true, cancelable: true,
+            }));
+        })()""" % json.dumps(forward))
+
+    def _open_add_labels(self):
+        self._click_menu("Memories")
+        self._press_bulk('[data-focus="add-btn"]')
+        self._press_bulk('[data-focus="compose-labels-toggle"]')
+
+    def _type_window_field(self, selector, value):
+        self.cdp.eval("""(() => {
+            const field = document.querySelector(%s);
+            field.value = %s;
+            field.dispatchEvent(new Event('input', {bubbles: true}));
+        })()""" % (json.dumps(selector), json.dumps(value)))
+
+    def _clear_proposal(self, text, grants, paused):
+        for row in inbox.waiting(self.backend.m1):
+            if row.get("text") == text:
+                (memory_store.local_dir(self.ws) / "inbox" / (row["id"] + ".json")).unlink(missing_ok=True)
+                self.cdp.eval("""(() => {
+                    for (const key of Object.keys(sessionStorage).filter(key => key.startsWith('aikb_drafts:'))) {
+                        const drafts = JSON.parse(sessionStorage.getItem(key));
+                        delete drafts[%s];
+                        sessionStorage.setItem(key, JSON.stringify(drafts));
+                    }
+                })()""" % json.dumps("labels:inbox:" + row["id"]))
+        for row in self.bridge.record_overview(text)["memories"]:
+            if row["text"] == text:
+                self.bridge.record_delete(row["memory"], row["tips"])
+        self.backend.m1._save_grants(grants)
+        self.backend.set_capture_paused(paused)
+        self.cdp.call("Page.reload")
+        self._wait_ready()
+
+    def _clear_add_label_fixture(self, texts=()):
+        for text in texts:
+            for row in self.bridge.record_overview(text)["memories"]:
+                if row["text"] == text:
+                    self.bridge.record_delete(row["memory"], row["tips"])
+        self.cdp.eval("""(() => {
+            for (const key of Object.keys(sessionStorage).filter(key => key.startsWith('aikb_drafts:'))) {
+                const drafts = JSON.parse(sessionStorage.getItem(key));
+                delete drafts.add;
+                delete drafts['labels:add'];
+                sessionStorage.setItem(key, JSON.stringify(drafts));
+            }
+        })()""")
+        self.cdp.call("Page.reload")
+        self._wait_ready()
+
+    def test_rc6_add_pasted_memories_with_two_scopes_and_tags(self):
+        texts = ("The amethyst canoe travels upstream.", "The bronze compass points east.")
+        try:
+            self._open_add_labels()
+            self._press_bulk('#compose-labels input[value="work"]')
+            self._type_window_field("#compose-labels [list=tag-list]", "Boating")
+            self.cdp.eval("document.querySelector('#compose-labels [list=tag-list]').focus()")
+            self._key("Enter")
+            self._type_window_field("#compose-labels [list=tag-list]", "Outdoors")
+            self._press_bulk(".switch button", "Several")
+            self._wait_for("document.querySelector('.switch [aria-pressed=true]')?.textContent === 'Several'")
+            self.assertEqual(self.cdp.eval("[...document.querySelectorAll('#compose-labels input:checked')].map(i => i.value)"),
+                             ["Boating", "personal", "work"])
+            self.assertEqual(self.cdp.eval("document.getElementById('add-also').textContent"), "+ Work")
+            self.assertIn("can read this once it is saved", self.cdp.eval("document.querySelector('#add-who').textContent"))
+            self._type_window_field("#add-text", "\n".join(texts))
+            self._press_bulk(".top button.go")
+            self._wait_for("!document.querySelector('#add-text')")
+            for text in texts:
+                row = next(row for row in self.bridge.record_overview(text)["memories"] if row["text"] == text)
+                self.assertEqual(row["scopes"], ["personal", "work"])
+                self.assertEqual(set(row["tags"]), {"Boating", "Outdoors"})
+            self._press_bulk('[data-focus="add-btn"]')
+            self.assertEqual(self.cdp.eval("document.querySelector('[data-focus=compose-labels-toggle]').getAttribute('aria-expanded')"), "false")
+        finally:
+            self._clear_add_label_fixture(texts)
+
+    def test_rc6_inbox_approve_with_two_scopes_and_typed_tag(self):
+        service = self.backend.m1
+        grants = service.get_grants()
+        paused = service._read_meta().get("capture_paused", False)
+        text = "The orange field notebook belongs in the porch cabinet."
+        ev = self.cdp.eval
+        try:
+            self.backend.set_capture_paused(False)
+            self.backend.set_assistant_access("claude-code", "read-write", ["work"], None)
+            self.assertEqual(self.bridge.set_assistant_auto_save("claude-code", False)["status"], "ok")
+            self.assertEqual(inbox.propose(service, "claude-code", "work", text), ("Sent for review", False))
+            self._click_menu("Inbox")
+            self._press_bulk('.top button[title="Refresh"]')
+            self._press_bulk(".top button", "Select")
+            self._wait_for("""(() => {
+                const row = [...document.querySelectorAll('.inbox-selection ~ .row')].find(
+                    row => row.querySelector('.row-text').textContent === %s);
+                if (!row) return false;
+                row.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true}));
+                return Boolean(document.querySelector('.row-menu'));
+            })()""" % json.dumps(text))
+            self.assertFalse(ev("Boolean(document.querySelector('[data-focus=compose-labels-toggle]'))"))
+            self._press_bulk(".row-menu button", "Open")
+            self._press_bulk('[data-focus="compose-labels-toggle"]')
+            self.assertEqual(ev("[...document.querySelectorAll('#compose-labels input:checked')].map(i => i.value)"), ["work"])
+            self._press_bulk('#compose-labels input[value="personal"]')
+            self._type_window_field("#compose-labels [list=tag-list]", "Fieldwork")
+            self._press_bulk(".act button.go")
+            self._wait_for("document.querySelector('.read .say')?.textContent !== " + json.dumps(text))
+            row = next(row for row in self.bridge.record_overview(text)["memories"] if row["text"] == text)
+            self.assertEqual((row["scopes"], row["tags"]), (["personal", "work"], ["Fieldwork"]))
+        finally:
+            self._clear_proposal(text, grants, paused)
+
+    def test_rc6_choices_of_a_memory_never_written_do_not_come_back(self):
+        ev = self.cdp.eval
+        try:
+            self._open_add_labels()
+            self._press_bulk('#compose-labels input[value="work"]')
+            self._type_window_field("#compose-labels [list=tag-list]", "Boating")
+            self._press_bulk('[data-focus="compose-labels-toggle"]')
+            self.assertEqual(ev("document.getElementById('compose-labels-now').textContent"), "Personal + Work · Boating")
+            self._press_bulk(".top button", "Cancel")
+            self._press_bulk('[data-focus="add-btn"]')
+            self._wait_for("Boolean(document.querySelector('#add-text'))")
+            self.assertEqual(ev("[...document.querySelectorAll('#compose-labels input:checked')].map(i => i.value)"), ["personal"])
+            self.assertEqual(ev("[document.getElementById('compose-labels-now').textContent, document.getElementById('add-also').textContent]"), ["", ""])
+        finally:
+            self._clear_add_label_fixture()
+
+    def test_rc6_a_removed_scope_is_not_chosen_any_more(self):
+        added = self.bridge.scope_add("RC Six Temporary")
+        scope = added["scope"]
+        ev = self.cdp.eval
+        try:
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._open_add_labels()
+            self._press_bulk('#compose-labels input[value="%s"]' % scope)
+            self._press_bulk('#compose-labels input[value="personal"]')
+            self._type_window_field("#add-text", "The jade kettle whistles twice.")
+            self.assertEqual(self.bridge.scope_remove(scope)["status"], "ok")
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Memories")
+            self._press_bulk('[data-focus="add-btn"]')
+            self._wait_for("Boolean(document.querySelector('#add-text'))")
+            self.assertEqual(ev("document.querySelector('#add-text').value"), "The jade kettle whistles twice.")
+            self.assertEqual(ev("[...document.querySelectorAll('#compose-labels input:checked')].map(i => i.value)"), [])
+            self.assertTrue(ev("document.querySelector('.top button.go').disabled"))
+            ev("(() => { const s = document.getElementById('add-scope'); s.value = 'work'; s.dispatchEvent(new Event('change')); })()")
+            self.assertEqual(ev("[...document.querySelectorAll('#compose-labels input:checked')].map(i => i.value)"), ["work"])
+            self.assertFalse(ev("document.querySelector('.top button.go').disabled"))
+        finally:
+            self.bridge.scope_remove(scope)
+            self._clear_add_label_fixture()
+
+    def test_rc6_approving_many_leaves_a_suggestion_with_own_changes(self):
+        service = self.backend.m1
+        grants = service.get_grants()
+        paused = service._read_meta().get("capture_paused", False)
+        text = "The violet ladder leans on the north wall."
+        ev = self.cdp.eval
+        row = """[...document.querySelectorAll('.inbox-selection ~ .row')].find(
+            row => row.querySelector('.row-text').textContent === %s)""" % json.dumps(text)
+        try:
+            self.backend.set_capture_paused(False)
+            self.backend.set_assistant_access("claude-code", "read-write", ["work"], None)
+            self.assertEqual(self.bridge.set_assistant_auto_save("claude-code", False)["status"], "ok")
+            self.assertEqual(inbox.propose(service, "claude-code", "work", text), ("Sent for review", False))
+            self._click_menu("Inbox")
+            self._press_bulk('.top button[title="Refresh"]')
+            self._wait_for("document.querySelector('.read .say')?.textContent === " + json.dumps(text))
+            self._press_bulk(".act button[data-focus=edit]")
+            self._wait_for("Boolean(document.querySelector('[data-focus=compose-labels-toggle]')) && !document.getElementById('inbox-label-who').hidden")
+            self.assertIn("can read this once it is saved", ev("document.getElementById('inbox-label-who').textContent"))
+            self.cdp.eval("[...document.querySelectorAll('.act button')].find(b => b.textContent.startsWith('Cancel')).click()")
+            self._press_bulk('[data-focus="compose-labels-toggle"]')
+            self._press_bulk('#compose-labels input[value="personal"]')
+            self._press_bulk(".top button", "Select")
+            self._wait_for("Boolean(%s)" % row)
+            ev("%s.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true}))" % row)
+            self.assertFalse(ev("[...document.querySelectorAll('.row-menu button')].some(b => b.textContent.startsWith('Approve'))"))
+            self._key("Escape")
+            ev("%s.querySelector('input').click()" % row)
+            self._press_bulk(".inbox-selection button", "Approve")
+            self._wait_for("(document.querySelector('#toast')?.textContent || '').includes('has changes of yours')")
+            self.assertTrue(any(p.get("text") == text for p in self.bridge.record_overview("")["inbox"]))
+        finally:
+            self._clear_proposal(text, grants, paused)
+
+    def test_rc6_save_requires_one_scope(self):
+        try:
+            self._open_add_labels()
+            self._press_bulk("#compose-labels input:checked")
+            self.assertTrue(self.cdp.eval("document.querySelector('.top button.go').disabled"))
+            self.assertEqual(self.cdp.eval("document.getElementById('add-who').textContent"), "Choose at least one scope.")
+            self._press_bulk('#compose-labels input[value="work"]')
+            self.assertFalse(self.cdp.eval("document.querySelector('.top button.go').disabled"))
+        finally:
+            self._clear_add_label_fixture()
+
+    def test_rc6_add_keeps_labels_after_declining_a_warning(self):
+        try:
+            self._open_add_labels()
+            self._press_bulk('#compose-labels input[value="work"]')
+            self._type_window_field("#compose-labels [list=tag-list]", "Security")
+            self._type_window_field("#add-text", "Use a password manager when travelling.")
+            self._press_bulk(".top button.go")
+            self._press_bulk("#record-dialog[open] button[value=cancel]")
+            self._wait_for("!document.querySelector('.top button.go').disabled")
+            self.assertEqual(self.cdp.eval("[...document.querySelectorAll('#compose-labels input:checked')].map(i => i.value)"),
+                             ["personal", "work"])
+            self.assertEqual(self.cdp.eval("document.querySelector('#compose-labels [list=tag-list]').value"), "Security")
+        finally:
+            self._clear_add_label_fixture()
+
+    def test_rc6_scope_buttons_already_on_screen_disable_and_restore_focus(self):
+        added = self.bridge.scope_add("RC Six Harbour")
+        self.assertEqual(added["status"], "ok")
+        scope = added["scope"]
+        ev = self.cdp.eval
+        try:
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("RC Six Harbour")
+            self._wait_for("Boolean(document.querySelector('[data-focus=scope-remove]'))")
+            ev("""(() => {
+                pywebview.api.scope_remove = () => new Promise(done => {
+                    window.finishRemoval = () => done({status: 'error', message: 'Try again'});
+                });
+                document.querySelector('[data-focus=scope-remove]').focus();
+            })()""")
+            self._press_bulk('[data-focus="scope-remove"]')
+            buttons = "[...document.querySelectorAll('[data-focus=scope-add], [data-focus=scope-rename], [data-focus=scope-remove]')]"
+            self._wait_for(f"Boolean(window.finishRemoval) && {buttons}.length === 3 && {buttons}.every(b => b.disabled)")
+            ev("window.finishRemoval()")
+            self._wait_for(f"{buttons}.every(b => !b.disabled) && document.activeElement.dataset.focus === 'scope-remove'")
+        finally:
+            self.bridge.scope_remove(scope)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc6_notes_drop_ticks_hidden_by_folding_sorting_or_search(self):
+        ev = self.cdp.eval
+        paths = ["personal/rc-six-lantern.md", "work/rc-six-trellis.md"]
+        prior_fold = self.backend.window_preferences().get("notes-fold", [False, []])
+        sort_key = "aikb-note-sort"
+        prior_sort = ev(f"localStorage.getItem({json.dumps(sort_key)})")
+        try:
+            for path in paths:
+                (self.ws / path).write_text("# Browser fixture\n" + path, encoding="utf-8")
+            self.bridge.set_window_preference("notes-fold", [False, []])
+            ev("localStorage.setItem('aikb-note-sort', 'name')")
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Notes")
+            self._press_bulk(".body button", "Select notes")
+            for path in paths:
+                self._press_bulk(".note-folder-group input[value=" + json.dumps(path) + "]")
+            ev("""[...document.querySelectorAll('.note-folder-group')].find(
+                group => group.querySelector('input[value="personal/rc-six-lantern.md"]')
+            ).querySelector('button.list-section-head').click()""")
+            self._wait_for("document.getElementById('note-selected-count')?.textContent === '1 selected'")
+            # Use the real list, with the selected note moved to a later page by the new sort.
+            ev("""(() => {
+                const list = pywebview.api.note_list;
+                pywebview.api.note_list = async (...args) => {
+                    const result = await list(...args);
+                    if (args[4] === 'newest' && result.status === 'ok') {
+                        result.notes = result.notes.filter(note => note.path !== 'work/rc-six-trellis.md');
+                    }
+                    return result;
+                };
+                const sort = document.querySelector('#note-sort');
+                sort.value = 'newest';
+                sort.dispatchEvent(new Event('change'));
+            })()""")
+            self._wait_for("document.getElementById('note-selected-count')?.textContent === '0 selected'")
+            ev("""(() => {
+                delete pywebview.api.note_list;
+                const sort = document.querySelector('#note-sort');
+                sort.value = 'name';
+                sort.dispatchEvent(new Event('change'));
+            })()""")
+            self._press_bulk('.note-folder-group input[value="work/rc-six-trellis.md"]')
+            self._type_window_field("#note-q", "rc-six-lantern")
+            self._wait_for("document.getElementById('note-selected-count')?.textContent === '0 selected'")
+            self.assertTrue(ev("document.querySelector('.note-selection button:nth-of-type(2)').disabled"))
+        finally:
+            for path in paths:
+                (self.ws / path).unlink(missing_ok=True)
+            self.bridge.set_window_preference("notes-fold", prior_fold)
+            self._restore_bulk_window(None, sort_key, prior_sort)
+
+    def test_rc6_note_conversion_banner_says_capturing_is_paused(self):
+        from aikb_app import note_memories
+
+        path = "work/rc-six-paused.md"
+        paused = self.backend.m1._read_meta().get("capture_paused", False)
+        try:
+            (self.ws / path).write_text("# Paused fixture\nWait before sending.", encoding="utf-8")
+            self.assertEqual(self.bridge.note_memory_queue([path]).get("count"), 1)
+            self.backend.set_capture_paused(True)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Notes")
+            self._wait_for("document.getElementById('note-conversion')?.textContent.includes('Capturing is paused.')")
+        finally:
+            for key, job in note_memories._state(memory_store._store(self.ws))["jobs"].items():
+                if job["path"] == path:
+                    self.bridge.note_memory_decide(key, "skip")
+            (self.ws / path).unlink(missing_ok=True)
+            self.backend.set_capture_paused(paused)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc5_folded_notes_can_be_searched_and_stay_folded_after_reload(self):
+        ev = self.cdp.eval
+        self._click_menu("Notes")
+        self._wait_for("document.querySelectorAll('.list-section-head').length >= 3")
+        previous = self.backend.window_preferences().get("notes-fold", [False, []])
+        try:
+            self._press_bulk(".note-fold-controls button", "Fold all")
+            self._wait_for("!document.querySelector('.note-folder-group .row')")
+            self.assertTrue(ev("[...document.querySelectorAll('button.list-section-head')].every(b => b.getAttribute('aria-expanded') === 'false')"))
+            self._wait_for("(await pywebview.api.get_overview()).workspace.window_preferences['notes-fold']?.[0] === true")
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Notes")
+            self._wait_for("document.querySelectorAll('.list-section-head[aria-expanded=false]').length >= 3")
+            ev("""(() => {
+                const q = document.getElementById('note-q');
+                q.focus(); q.value = 'metric measurements';
+                q.dispatchEvent(new Event('input', {bubbles: true}));
+            })()""")
+            self._wait_for("document.querySelector('.note-folder-group .row')?.textContent.includes('Recipes')")
+            self.assertEqual(ev("document.activeElement.id"), "note-q")
+            self._window_history_key()
+            self._wait_for("document.getElementById('note-q')?.value === '' && Boolean(document.querySelector('.list-section-head[aria-expanded=false]'))")
+        finally:
+            self.bridge.set_window_preference("notes-fold", previous)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc5_turn_notes_into_memories_and_undo_the_group(self):
+        from aikb_app import note_memories
+
+        ev = self.cdp.eval
+        path = "work/browser-conversion.md"
+        self.backend.set_assistant_access("codex", "read-write", ["work"], None)  # another test limits it to a project
+        self.addCleanup(self.backend.set_capture_paused, self.backend.m1._read_meta().get("capture_paused", False))
+        self.backend.set_capture_paused(False)
+        file = self.ws / path
+        file.write_text("# Review fixture\nCheck the release labels.\n", encoding="utf-8")
+        prior_fold = self.backend.window_preferences().get("notes-fold", [False, []])
+        self.bridge.set_window_preference("notes-fold", [False, []])
+        self.cdp.call("Page.reload")
+        self._wait_ready()
+        try:
+            self._click_menu("Notes")
+            self._wait_for("""(() => {
+                const row = [...document.querySelectorAll('.note-folder-group .row')].find(
+                    row => row.textContent.includes('browser-conversion.md'));
+                if (!row) return false;
+                row.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true}));
+                return Boolean(document.querySelector('.row-menu'));
+            })()""")
+            self._press_bulk(".row-menu button", "Turn into memories")
+            self._wait_for("Boolean(document.querySelector('#note-conversion')) && document.querySelector('#note-conversion').textContent.includes('1 note waiting')")
+            self.assertTrue(ev("document.querySelector('#note-conversion').textContent.includes('provider will see')"))
+            state = note_memories._state(memory_store._store(self.ws))
+            note = note_memories.next_note(self.backend.m1, "codex", state["request"])
+            section = note["sections"][0]["section"]
+            note_memories.submit(self.backend.m1, "codex", note["id"], [
+                dict(text="Check the release labels.", topic="release labels", section=section),
+                dict(text="Review token rotation quarterly.", topic="rotation policy", section=section),
+            ])
+            self._press_bulk(".top button[title=Refresh]")
+            self._press_bulk("#note-conversion button", "Review next note")
+            self._wait_for("document.querySelectorAll('#note-review input[type=checkbox]').length === 2")
+            self.assertEqual(ev("[...document.querySelectorAll('#note-review input[type=checkbox]')].map(box => box.checked)"),
+                             [True, False])
+            self._press_bulk("#note-review button", "Open note")
+            self._wait_for("Boolean(document.querySelector('.note-read')) && document.querySelector('.note-read').textContent.includes('Check the release labels.')")
+            self._press_bulk(".top button[data-focus=back]")
+            self._wait_for("Boolean(document.getElementById('note-review'))")
+            ev("""(() => {
+                const first = document.querySelector('#note-review textarea');
+                first.value = 'Check release labels before publishing.';
+                first.dispatchEvent(new Event('input', {bubbles: true}));
+                const checks = document.querySelectorAll('#note-review input[type=checkbox]');
+                if (!checks[0].checked) throw new Error('an edited memory stays ticked');
+                checks[1].click();
+            })()""")
+            ev("document.querySelectorAll('#note-review input[type=checkbox]').forEach(box => box.click())")
+            self.assertTrue(ev("[...document.querySelectorAll('#note-review button')].find(b => b.textContent === 'Save the ticked ones').disabled"))
+            ev("document.querySelectorAll('#note-review input[type=checkbox]').forEach(box => box.click())")
+            self._press_bulk("#note-review button", "Back to notes")  # what was typed is still there afterwards
+            self._wait_for("document.activeElement?.dataset.focus === 'review-next'")
+            self._press_bulk("#note-conversion button", "Review next note")
+            self._wait_for("document.querySelector('#note-review textarea')?.value === 'Check release labels before publishing.'")
+            self.assertEqual(ev("document.querySelectorAll('#note-review input[type=checkbox]:checked').length"), 2)
+            ev("""(() => {
+                pywebview.api.note_memory_decide = () => new Promise(done => {
+                    window.finishNoteSave = () => done({status: 'error', message: 'Try again'});
+                });
+                window.noteSave = [...document.querySelectorAll('#note-review button')].find(b => b.textContent === 'Save the ticked ones');
+                window.noteSave.focus();
+            })()""")
+            self._press_bulk("#note-review button", "Save the ticked ones")
+            self._wait_for("Boolean(window.finishNoteSave) && window.noteSave.disabled")
+            ev("(window.finishNoteSave(), delete pywebview.api.note_memory_decide)")
+            self._wait_for("!window.noteSave.disabled && document.activeElement === window.noteSave")
+            self._press_bulk("#note-review button", "Save the ticked ones")
+            self._wait_for("!document.getElementById('note-review') && ![...document.querySelectorAll('.note-folder-group .row')].some(row => row.textContent.includes('browser-conversion.md'))")
+            self._wait_for("Boolean(document.querySelector('#toast button')) && document.querySelector('#toast').textContent.includes('2 memories saved')")
+            self._press_bulk("#toast button")
+            self._wait_for("Boolean(document.querySelector('#record-dialog[open]'))")
+            self._press_bulk("#record-dialog[open] button[value=confirm]", "Undo")
+            self._wait_for("[...document.querySelectorAll('.note-folder-group .row')].some(row => row.textContent.includes('browser-conversion.md'))")
+        finally:
+            file.unlink(missing_ok=True)
+            state = note_memories._state(memory_store._store(self.ws))
+            for key, job in state["jobs"].items():
+                if job["path"] == path:
+                    self.bridge.note_memory_decide(key, "skip")
+            for memory in self.bridge.record_overview()["memories"]:
+                if memory.get("source", {}).get("note") == path and not memory["deleted"]:
+                    self.bridge.record_delete(memory["memory"], memory["tips"])
+            self.bridge.set_window_preference("notes-fold", prior_fold)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc5_choose_several_notes_or_a_folder_and_keep_documents(self):
+        from aikb_app import note_memories
+
+        ev = self.cdp.eval
+        folder = self.ws / "browser-conversion"
+        folder.mkdir()
+        for name in ("choose-a.md", "choose-b.md", "choose-c.md"):
+            (folder / name).write_text("# Sample note\nOwner selected.\n", encoding="utf-8")
+        prior_fold = self.backend.window_preferences().get("notes-fold", [False, []])
+        self.bridge.set_window_preference("notes-fold", [False, []])
+        self.cdp.call("Page.reload")
+        self._wait_ready()
+        try:
+            self._click_menu("Notes")
+            self._wait_for("""(() => {
+                const select = document.getElementById('note-folder');
+                if (!select || ![...select.options].some(option => option.value === '/browser-conversion')) return false;
+                select.value = '/browser-conversion';
+                select.dispatchEvent(new Event('change'));
+                return true;
+            })()""")
+            self._wait_for("document.querySelectorAll('.note-folder-group .row').length === 3")
+            self._press_bulk(".note-folder-group .row")
+            self._press_bulk(".top button", "Turn into memories")
+            self._wait_for("Boolean(document.querySelector('#note-conversion')) && document.querySelector('#note-conversion').textContent.includes('1 note waiting')")
+            self._press_bulk(".body button", "Select notes")
+            self._wait_for("document.querySelectorAll('.msg-select-row input[type=checkbox]:enabled').length === 2")
+            ev("[...document.querySelectorAll('.msg-select-row input[type=checkbox]:enabled')].forEach(box => box.click())")
+            self._press_bulk(".note-selection button", "Turn into memories")
+            self._wait_for("Boolean(document.querySelector('#note-conversion')) && document.querySelector('#note-conversion').textContent.includes('3 notes waiting')")
+            self._press_bulk(".note-folder-head button[aria-label^=Actions]")
+            self._press_bulk(".row-menu button", "Keep as documents")
+            self._wait_for("!document.querySelector('#note-conversion') && !document.querySelector('.note-folder-group .row')")
+            self._press_bulk(".body button", "Show all notes and documents")
+            self._wait_for("document.querySelectorAll('.note-folder-group .row').length === 3")
+        finally:
+            state = note_memories._state(memory_store._store(self.ws))
+            for key, job in state["jobs"].items():
+                if job["path"].startswith(folder.name + "/"):
+                    self.bridge.note_memory_decide(key, "skip")
+            (self.ws / note_memories.CHOICES / note_memories._choice_name(folder.name)).unlink(missing_ok=True)
+            for file in folder.glob("*.md"):
+                file.unlink()
+            folder.rmdir()
+            self.bridge.set_window_preference("notes-fold", prior_fold)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc5_section_hint_matches_keyboard_tooltip_and_can_be_hidden(self):
+        ev = self.cdp.eval
+        self._click_menu("Notes")
+        previous = self.backend.window_preferences().get("hide-hint:note", False)
+        try:
+            ev("(() => { document.activeElement.blur(); document.querySelector('[data-menu-view=note]').focus(); })()")
+            self._wait_for("!document.getElementById('section-tooltip').hidden")
+            self.assertTrue(ev("""(() => {
+                const tip = document.getElementById('section-tooltip');
+                return tip.getBoundingClientRect().left >= document.getElementById('menu').getBoundingClientRect().right &&
+                    document.querySelector('.section-hint span').textContent === tip.textContent &&
+                    tip.textContent.includes('short facts');
+            })()"""))
+            self._press_bulk(".section-hint button", "Hide")
+            self._wait_for("(await pywebview.api.get_overview()).workspace.window_preferences['hide-hint:note'] === true")
+            self._click_menu("Memories")
+            self.assertTrue(ev("document.querySelector('.section-hint').textContent.includes('short facts')"))
+            self._click_menu("Notes")
+            self.assertFalse(ev("Boolean(document.querySelector('.section-hint'))"))
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Notes")
+            self.assertFalse(ev("Boolean(document.querySelector('.section-hint'))"))
+        finally:
+            self.bridge.set_window_preference("hide-hint:note", previous)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def _need_notes(self):
+        """The menu shows Notes only while there are some. Do not rely on another test for that."""
+        if not list((self.ws / "work").glob("*.md")):
+            file = self.ws / "work" / "any-note.md"
+            file.parent.mkdir(exist_ok=True)
+            file.write_text("# Any note\nA plain line.\n", encoding="utf-8")
+            self.addCleanup(file.unlink, missing_ok=True)
+        self.cdp.call("Page.reload")
+        self._wait_ready()
+        self._wait_for("[...document.querySelectorAll('#menu .mi b')].some(b => b.textContent.trim() === 'Notes')")
+
+    def _tick(self, label):
+        self._wait_for(f"""[...document.querySelectorAll('#record-dialog[open] .label-box')].some(b => b.textContent.startsWith({json.dumps(label)}))""")
+        self.cdp.eval(f"""[...document.querySelectorAll('#record-dialog[open] .label-box')].find(b => b.textContent.startsWith({json.dumps(label)})).querySelector('input').click()""")
+
+    def _undo_labels(self):
+        """Undo asks first only when somebody gains or loses access."""
+        self._wait_for("Boolean(document.querySelector('#record-dialog[open]')) || document.getElementById('toast')?.textContent.includes('Change undone.')")
+        if self.cdp.eval("Boolean(document.querySelector('#record-dialog[open]'))"):
+            self._press_bulk("#record-dialog[open] button[value=confirm]", "Undo")
+        self._wait_for("document.getElementById('toast')?.textContent.includes('Change undone.')")
+
+    def _key(self, key, **mods):
+        event = json.dumps({"key": key, "bubbles": True, "cancelable": True, **mods})
+        return self.cdp.eval(f"document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {event}))")
+
+    def test_rc5_shortcut_presets_and_own_keys(self):
+        ev = self.cdp.eval
+        mac = ev("/Mac/.test(navigator.platform)")
+        key = lambda action: f"document.querySelector('[data-key-action={action}]').textContent"
+        def preset(name):
+            ev(f"(() => {{ const s = document.getElementById('setting-key-preset'); s.value = '{name}'; s.dispatchEvent(new Event('change')); }})()")
+        prior = self.backend.window_preferences().get("shortcuts", ["aikb", {}])
+        try:
+            self._click_menu("Settings")
+            self._wait_for("Boolean(document.getElementById('setting-key-preset'))")
+            for name in ("nano", "emacs", "vscode", "vim"):
+                preset(name)
+                self._wait_for(f"document.getElementById('setting-key-preset').value === '{name}' && document.activeElement.id === 'setting-key-preset'")
+                self.assertEqual(ev("[...document.querySelectorAll('[data-key-action]')].filter(b => b.textContent === 'None').length"), 0, name)
+            self.assertEqual(ev(key("undo")), "U")
+            ev("document.querySelector('#key-details summary').click()")
+            self._wait_for("document.getElementById('key-details').open")
+            if os.environ.get("AIKB_TEST_PICTURES"):
+                ev("document.getElementById('key-details').scrollIntoView({block: 'center'})")
+                Path(os.environ["AIKB_TEST_PICTURES"], "keys.png").write_bytes(__import__("base64").b64decode(self.cdp.call("Page.captureScreenshot")["data"]))
+            ev("(b => { b.focus(); b.click(); })(document.querySelector('[data-key-action=add]'))")
+            self._key("j")
+            self.assertIn("Next in the list", ev("document.getElementById('key-said').textContent"))
+            self._key("c", **{"metaKey" if mac else "ctrlKey": True})
+            self.assertIn("already does something else", ev("document.getElementById('key-said').textContent"))
+            self._key("g", ctrlKey=True)
+            self._wait_for(f"{key('add')} === '{'⌃G' if mac else 'Ctrl+G'}' && document.activeElement.dataset.keyAction === 'add'")
+            self._wait_for("(await pywebview.api.get_overview()).workspace.window_preferences.shortcuts?.[1].add === 'ctrl+g'")
+            self._click_menu("Memories")
+            self._wait_for("document.querySelector('main h1')?.textContent === 'Memories'")
+            ev("document.activeElement.blur()")
+            self._key("n")
+            self.assertFalse(ev("Boolean(document.getElementById('add-text'))"))  # the AIKB key does nothing under Vim
+            self.assertFalse(self._key("g", ctrlKey=True))  # taken, so the browser does nothing with it
+            self._wait_for("Boolean(document.getElementById('add-text'))")
+            self._key("Escape")
+            self._wait_for("!document.getElementById('add-text')")
+            self._click_menu("Settings")
+            self._wait_for("Boolean(document.querySelector('[data-key-action=add]'))")
+            ev("(b => { b.focus(); b.click(); })(document.querySelector('[data-key-action=add]'))")
+            self._key("Backspace")
+            self._wait_for(f"{key('add')} === 'None'")
+            preset("aikb")
+            self._press_bulk("#record-dialog[open] button[value=confirm]", "Use them")
+            self._wait_for(f"{key('add')} === 'N'")
+            for bad in (["vim"], ["x" * 21, {}], ["vim", {"add": 5}], ["vim", []], "vim"):
+                self.assertEqual(self.bridge.set_window_preference("shortcuts", bad)["status"], "error", bad)
+        finally:
+            ev("document.querySelector('dialog[open]')?.close('cancel')")
+            self.bridge.set_window_preference("shortcuts", prior)
+
+    def test_rc5_buttons_work_after_an_undo_on_another_screen(self):
+        ev = self.cdp.eval
+        made = [self.bridge.record_add(f"Kettle {n} whistles", "personal")["changes"][0] for n in range(2)]
+        try:
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Memories")
+            self._press_bulk('[data-focus="mem-select"]')
+            ev("[...document.querySelectorAll('.memory-check')].filter(c => c.closest('.row, li, div').textContent.includes('Kettle')).slice(0, 2).forEach(c => c.click())")
+            self._press_bulk("main button", "Remove")
+            self._press_bulk("#record-dialog[open] button[value=confirm]", "Remove")
+            self._wait_for("document.getElementById('toast')?.textContent.includes('removed')")
+            self._click_menu("Inbox")
+            self._press_bulk("#toast button")
+            self._wait_for("document.getElementById('toast')?.textContent.includes('put back')")
+            time.sleep(.5)
+            self.assertEqual(ev("[...document.querySelectorAll('main .btn')].filter(b => b.disabled).map(b => b.textContent)"), [])
+        finally:
+            for one in self.bridge.record_overview("Kettle")["memories"]:
+                if not one["deleted"]:
+                    self.bridge.record_delete(one["memory"], one["tips"])
+
+    def test_rc5_a_cancelled_labels_question_leaves_the_next_one_usable(self):
+        ev = self.cdp.eval
+        made = self.bridge.record_add("The anchor is rusty", "personal")["changes"][0]
+        try:
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Memories")
+            self._wait_for("[...document.querySelectorAll('button.row')].some(r => r.textContent.includes('anchor'))")
+            ev("[...document.querySelectorAll('button.row')].find(r => r.textContent.includes('anchor')).click()")
+            self._press_bulk("main [data-focus=labels]")
+            self._wait_for("Boolean(document.querySelector('#record-dialog[open] input[type=text]'))")
+            # A choice that cannot be saved, then away before the look at it has come back.
+            ev("""(() => {
+                const d = document.getElementById('record-dialog');
+                d.querySelectorAll('input[type=checkbox]').forEach(c => { if (c.checked) c.click(); });
+                const tag = d.querySelector('input[type=text]');
+                tag.value = 'x';
+                tag.dispatchEvent(new Event('input', { bubbles: true }));
+                d.close('cancel');
+            })()""")
+            time.sleep(.6)
+            self._press_bulk("main .btn.no", "Delete")
+            self._wait_for("Boolean(document.querySelector('#record-dialog[open]'))")
+            self.assertFalse(ev("document.getElementById('record-dialog-confirm').disabled"))
+            ev("document.querySelector('#record-dialog').close('cancel')")
+        finally:
+            for one in self.bridge.record_overview("anchor")["memories"]:
+                self.bridge.record_delete(one["memory"], one["tips"])
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc5_a_step_in_the_list_does_not_draw_it_again(self):
+        ev = self.cdp.eval
+        for n in range(3):
+            self.bridge.record_add(f"Paddle {n} is in the shed", "personal")
+        try:
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Memories")
+            self._wait_for("document.querySelectorAll('button.row[data-at]').length >= 3")
+            ev("(() => { document.activeElement.blur(); window.firstRow = document.querySelector('button.row[data-at]'); })()")
+            before = ev("Number(document.querySelector('button.row.on').dataset.at)")
+            self._key("j")
+            self._wait_for(f"document.querySelector('button.row.on').dataset.at === '{before + 1}'")
+            self.assertTrue(ev("window.firstRow.isConnected && document.querySelectorAll('button.row.on').length === 1"))
+            self.assertTrue(ev("document.activeElement === document.querySelector('button.row.on')"))
+        finally:
+            for one in self.bridge.record_overview("Paddle")["memories"]:
+                self.bridge.record_delete(one["memory"], one["tips"])
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc5_a_late_list_leaves_the_keyboard_in_the_menu(self):
+        ev = self.cdp.eval
+        self._click_menu("Memories")
+        ev("document.activeElement.blur()")
+        self._key("Tab")
+        self._wait_for("Boolean(document.querySelector('[data-menu-view=note]'))")
+        ev("document.querySelector('[data-menu-view=note]').focus({ focusVisible: true })")
+        ev("window.dispatchEvent(new Event('focus'))")
+        self.assertTrue(ev("document.activeElement.matches(':focus-visible')"))
+        ev("(() => { window.oldMenu = document.activeElement; document.querySelector('[data-menu-view=note]').click(); })()")
+        self._wait_for("(document.querySelector('.top h1')?.textContent || '').trim() === 'Notes' && !window.oldMenu.isConnected")
+        time.sleep(.5)
+        self.assertEqual(ev("document.activeElement.dataset.menuView || document.activeElement.tagName"), "note")
+
+    def _reload_with_notes(self, answer):
+        """Start the window again while the list of notes gives this answer."""
+        self._need_notes()
+        real = self.bridge.note_list
+        self.bridge.record_add("The ladder is behind the shed", "personal")
+        self.bridge.note_list = lambda *a: answer(lambda: real(*a))
+        self.cdp.call("Page.reload")
+
+    def _back_to_normal(self):
+        del self.bridge.note_list
+        for one in self.bridge.record_overview("ladder")["memories"]:
+            self.bridge.record_delete(one["memory"], one["tips"])
+        self.cdp.call("Page.reload")
+        self._wait_ready()
+
+    def test_rc5_notes_stay_in_the_menu_when_the_first_list_is_late(self):
+        import threading
+        go = threading.Event()
+        def late(real):
+            go.wait(10)
+            return real()
+        try:
+            self._reload_with_notes(late)
+            self._wait_ready()
+            self.assertFalse(self.cdp.eval("Boolean(document.querySelector('[data-menu-view=note]'))"))
+            self._click_menu("Assistants")
+            go.set()
+            self._wait_for("Boolean(document.querySelector('[data-menu-view=note]'))", timeout=8)
+            self.assertEqual(self.cdp.eval("document.querySelector('.top h1').textContent.trim()"), "Assistants")
+            self._click_menu("Notes")
+            self._wait_for("Boolean(document.querySelector('.note-folder-group button.row'))", timeout=8)
+        finally:
+            go.set()
+            self._back_to_normal()
+
+    def test_rc5_notes_stay_in_the_menu_when_the_list_cannot_be_read(self):
+        import threading
+        failed = dict(status="error", message="AIKB could not read your notes.", notes=[], found=0, next=None, total=0, guides=0, folders=[])
+        for move in (False, True):
+            go = threading.Event()
+            def late(real):
+                go.wait(10)
+                return failed
+            with self.subTest(move=move):
+                try:
+                    self._reload_with_notes(late)
+                    self._wait_ready()
+                    if move:
+                        self._click_menu("Assistants")
+                    go.set()
+                    self._wait_for("Boolean(document.querySelector('[data-menu-view=note]'))", timeout=8)
+                finally:
+                    go.set()
+                    self._back_to_normal()
+
+    def test_rc5_keys_act_on_what_is_in_front(self):
+        ev = self.cdp.eval
+        prior = self.backend.window_preferences().get("shortcuts", ["aikb", {}])
+        made = [self.bridge.record_add(f"Lantern {n} hangs in the shed", "personal")["changes"][0] for n in range(3)]
+        try:
+            self.bridge.set_window_preference("shortcuts", ["vscode", {}])
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Memories")
+            self._wait_for("document.querySelectorAll('button.row').length >= 3")
+            # The row with the focus counts, not the one the keys left behind.
+            wanted = ev("(r => { r.focus(); return r.querySelector('.row-text').textContent; })(document.querySelectorAll('button.row')[2])")
+            self._key("t", **{"metaKey" if ev("/Mac/.test(navigator.platform)") else "ctrlKey": True})
+            self._wait_for(f"document.querySelector('#record-dialog[open] .label-of')?.textContent === {json.dumps(wanted)}")
+            ev("document.querySelector('dialog[open]').close('cancel')")
+            self._wait_for("!document.querySelector('dialog[open]')")
+            ev("document.querySelectorAll('button.row')[2].click()")
+            self._wait_for(f"document.querySelector('.read')?.textContent.includes({json.dumps(wanted)})")
+            ev("document.activeElement.blur()")
+            self.assertTrue(self._key("ArrowDown"))  # an open text scrolls
+            self.assertTrue(ev(f"document.querySelector('.read').textContent.includes({json.dumps(wanted)})"))
+            self._press_bulk(".top [data-focus=back]")
+            self._wait_for("document.querySelectorAll('button.row').length >= 3")
+            ev("document.activeElement.blur()")
+            self.assertFalse(self._key("ArrowDown"))  # a list moves
+        finally:
+            for one in made:
+                self.bridge.record_delete(one["memory"], [one["revision"]])
+            self.bridge.set_window_preference("shortcuts", prior)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc5_tags_and_scopes_from_the_window(self):
+        ev = self.cdp.eval
+        saved = self.bridge.record_add("The ferry leaves at nine", "personal")["changes"][0]
+        mine = lambda: next(m for m in self.bridge.record_overview("ferry leaves")["memories"])
+        made = None
+        try:
+            self._click_menu("Memories")
+            self._press_bulk('[data-focus="scope-add"]')
+            self._wait_for("document.activeElement?.matches('#record-dialog[open] .dialog-field input')")
+            self.assertTrue(ev("document.getElementById('record-dialog-confirm').disabled"))
+            ev("""(() => { const i = document.activeElement; i.value = 'Boat <trip>'; i.dispatchEvent(new Event('input', {bubbles: true})); })()""")
+            self._press_bulk("#record-dialog[open] button[value=confirm]", "Add")
+            self._wait_for("[...document.querySelectorAll('#menu .mi b')].some(b => b.textContent === 'Boat <trip>')")
+            self._wait_for("document.activeElement?.dataset.focus === 'scope-add'")
+            made = self.bridge.record_overview()["own_scopes"][0]
+            self._wait_for("[...document.querySelectorAll('.row-text')].some(r => r.textContent.includes('ferry leaves'))")
+            ev("[...document.querySelectorAll('button.row')].find(r => r.textContent.includes('ferry leaves')).click()")
+            self._press_bulk('[data-focus="labels"]')
+            self._wait_for("document.activeElement?.matches('#record-dialog[open] [list=tag-list]')")
+            self.assertTrue(ev("document.getElementById('record-dialog-confirm').disabled"))
+            self._tick("Boat")
+            ev("""(() => { const i = document.querySelector('#record-dialog [list=tag-list]'); i.value = 'Summer'; i.dispatchEvent(new Event('input', {bubbles: true})); })()""")
+            if os.environ.get("AIKB_TEST_PICTURES"):
+                time.sleep(.3)
+                Path(os.environ["AIKB_TEST_PICTURES"], "labels.png").write_bytes(__import__("base64").b64decode(self.cdp.call("Page.captureScreenshot")["data"]))
+            self._press_bulk("#record-dialog[open] button[value=confirm]", "Save")
+            self._wait_for("document.getElementById('toast')?.textContent.includes('Saved.')")
+            self.assertEqual((mine()["scopes"], mine()["tags"]), (sorted([made, "personal"]), ["Summer"]))
+            self._wait_for("document.querySelector('.tag-chip')?.textContent === '#Summer'")
+            self._wait_for("document.activeElement?.dataset.focus === 'labels' && !document.activeElement.disabled")
+            if os.environ.get("AIKB_TEST_PICTURES"):
+                Path(os.environ["AIKB_TEST_PICTURES"], "labelled.png").write_bytes(__import__("base64").b64decode(self.cdp.call("Page.captureScreenshot")["data"]))
+            ev("document.querySelector('.tag-chip').click()")
+            self._wait_for("document.querySelector('h1')?.textContent === '#Summer' && document.querySelectorAll('button.row').length === 1")
+            self._press_bulk("#toast button", "UndoZ")
+            self._undo_labels()
+            self.assertEqual((mine()["scope"], mine().get("tags") or []), ("personal", []))
+            ev("[...document.querySelectorAll('#menu .mi')].find(b => b.textContent.includes('Boat')).click()")
+            self._press_bulk('[data-focus="scope-remove"]')
+            self._wait_for("![...document.querySelectorAll('#menu .mi b')].some(b => b.textContent.includes('Boat'))")
+            made = None
+        finally:
+            ev("document.querySelector('dialog[open]')?.close('cancel')")
+            self.bridge.record_delete(saved["memory"], mine()["tips"])
+            if made:
+                self.bridge.scope_remove(made)
+
+    def test_rc5_row_menu_uses_selection_and_restores_focus(self):
+        ev = self.cdp.eval
+        self._click_menu("Memories")
+        self._press_bulk('[data-focus="mem-select"]')
+        try:
+            ev("""(() => {
+                const [first, second] = document.querySelectorAll('.memory-check');
+                first.click(); second.click(); second.focus();
+                second.dispatchEvent(new KeyboardEvent('keydown', {key: 'F10', shiftKey: true, bubbles: true}));
+            })()""")
+            self._wait_for("document.querySelector('.row-menu')?.getAttribute('aria-label') === '2 selected'")
+            self.assertEqual(ev("[...document.querySelectorAll('.row-menu button')].map(b => b.textContent)"), ["Remove", "Tags and scopes…"])
+            ev("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}))")
+            self.assertEqual(ev("document.activeElement.textContent"), "Tags and scopes…")
+            ev("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))")
+            self.assertTrue(ev("document.activeElement.matches('.memory-check:checked')"))
+            ev("""document.activeElement.dispatchEvent(new MouseEvent('contextmenu', {
+                bubbles: true, cancelable: true, clientX: innerWidth - 1, clientY: innerHeight - 1
+            }))""")
+            self.assertTrue(ev("document.querySelector('.row-menu').getBoundingClientRect().right <= innerWidth"))
+            self._press_bulk(".row-menu button", "Remove")
+            self._wait_for("document.querySelector('#record-dialog[open] h2')?.textContent === 'Remove 2 memories?'")
+        finally:
+            ev("document.querySelector('#record-dialog[open] button[value=cancel]')?.click()")
+            self._press_bulk('[data-focus="mem-done"]')
+
+    def test_rc5_back_asks_before_leaving_unsaved_text(self):
+        ev = self.cdp.eval
+        self._click_menu("Memories")
+        self._press_bulk("button.row:not(:has(.pill))")
+        self._press_bulk('[data-focus="edit"]')
+        key = ev("Object.keys(sessionStorage).find(k => k.startsWith('aikb_drafts:'))")
+        original = ev(f"sessionStorage.getItem({json.dumps(key)})")
+        try:
+            ev("""(() => {
+                const ta = document.getElementById('editor-input');
+                ta.focus(); ta.value = 'Unsaved navigation draft';
+                ta.dispatchEvent(new Event('input', {bubbles: true}));
+            })()""")
+            self._window_history_key()
+            self._wait_for("document.querySelector('#record-dialog[open] h2')?.textContent === 'Leave this edit?'")
+            self._press_bulk('#record-dialog[open] button[value=cancel]')
+            self._wait_for("document.activeElement.id === 'editor-input'")
+            self._window_history_key()
+            self._press_bulk('#record-dialog[open] button[value=confirm]')
+            self._wait_for("!document.getElementById('editor-input') && Boolean(document.querySelector('#q'))")
+            self._window_history_key(forward=True)
+            self._wait_for("document.getElementById('editor-input')?.value === 'Unsaved navigation draft'")
+        finally:
+            if key is not None and original is not None:
+                ev(f"sessionStorage.setItem({json.dumps(key)}, {json.dumps(original)})")
+            else:
+                ev("Object.keys(sessionStorage).filter(k => k.startsWith('aikb_drafts:')).forEach(k => sessionStorage.removeItem(k))")
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_a_question_only_gets_its_own_answer(self):
+        self.assertEqual(self.cdp.eval("""(async () => {
+            const press = value => document.querySelector('#record-dialog button[value=' + value + ']').click();
+            const first = recordConfirm('First', '', 'Go'); press('cancel');
+            const second = recordConfirm('Second', '', 'Go'); press('confirm');
+            const third = recordConfirm('Third', '', 'Go');
+            const early = await Promise.all([first, second]);
+            press('cancel');
+            return [...early, await third, document.getElementById('record-dialog').open];
+        })()"""), [False, True, False, False])
+
+    def test_rc5_side_buttons_and_mac_wheel_gesture(self):
+        ev = self.cdp.eval
+        self._need_notes()
+        self._click_menu("Memories")
+        self._click_menu("Notes")
+        self._click_menu("Help and support")
+        ev("document.body.dispatchEvent(new MouseEvent('mouseup', {button: 3, bubbles: true}))")
+        self._wait_for("Boolean(document.getElementById('note-q'))")
+        ev("document.body.dispatchEvent(new MouseEvent('mouseup', {button: 4, bubbles: true}))")
+        self._wait_for("document.querySelector('.top h1')?.textContent === 'Help and support'")
+        if not ev("/Mac/.test(navigator.platform)"):
+            return
+        ev("""(() => {
+            const scroller = document.createElement('div');
+            scroller.style.cssText = 'width:100px;overflow-x:auto';
+            const content = document.createElement('div');
+            content.style.cssText = 'width:300px;height:10px';
+            scroller.append(content);
+            document.body.append(scroller);
+            window.rc5Wheel = target => target.dispatchEvent(new WheelEvent('wheel', {
+                deltaX: -90, bubbles: true, cancelable: true,
+            }));
+            window.rc5Wheel(content);
+            scroller.remove();
+            // After the first gesture ends, two events from the next one cause a single Back.
+            setTimeout(() => { window.rc5Wheel(document.body); window.rc5Wheel(document.body); }, 300);
+        })()""")
+        self.assertEqual(ev("document.querySelector('.top h1')?.textContent"), "Help and support")
+        self._wait_for("Boolean(document.getElementById('note-q'))")
+        self.assertNotEqual(ev("document.querySelector('.top h1')?.textContent"), "Memories")
+
+    def test_rc5_buttons_wake_up_when_a_slow_action_on_another_screen_ends(self):
+        ev = self.cdp.eval
+        self.bridge.record_add("The slow boat is green", "personal")
+        self.assertEqual(self.bridge.scope_add("Harbour")["status"], "ok")
+        harbour = next(s for s in self.bridge.record_overview()["own_scopes"] if "harbour" in s)
+        try:
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            ev("""(() => {
+                pywebview.api.record_delete_many = () => new Promise(done => {
+                    window.releaseRemoval = () => done({ status: 'error', message: 'Not now' });
+                });
+            })()""")
+            self._click_menu("Memories")
+            self._press_bulk('[data-focus="mem-select"]')
+            ev("[...document.querySelectorAll('.memory-check')].find(c => c.closest('.row, li, div').textContent.includes('slow boat')).click()")
+            self._press_bulk("main button", "Remove")
+            self._press_bulk("#record-dialog[open] button[value=confirm]", "Remove")
+            self._wait_for("Boolean(window.releaseRemoval)")
+            self._click_menu("Inbox")
+            self._click_menu("Harbour")  # an empty scope, so it can be removed, but not during another action
+            self._wait_for("document.querySelector('[data-focus=scope-remove]')?.disabled === true")
+            self.assertTrue(ev("document.querySelector('[data-focus=scope-add]').disabled && document.querySelector('[data-focus=scope-rename]').disabled"))
+            self._click_menu("Memories")
+            self._press_bulk("button.row:not(:has(.pill))")
+            self._wait_for("document.querySelector('main [data-focus=labels]')?.disabled === true")
+            ev("(() => { window.keptScreen = document.querySelector('main').firstChild; window.releaseRemoval(); })()")
+            self._wait_for("document.querySelector('main [data-focus=labels]')?.disabled === false")
+            self.assertTrue(ev("window.keptScreen === document.querySelector('main').firstChild"))
+            self._click_menu("Harbour")
+            self._press_bulk("[data-focus=scope-remove]")
+            self._wait_for("![...document.querySelectorAll('#menu .mi b')].some(b => b.textContent === 'Harbour')")
+        finally:
+            ev("(window.releaseRemoval?.(), delete pywebview.api.record_delete_many)")
+            if harbour in self.bridge.record_overview()["own_scopes"]:
+                self.bridge.scope_remove(harbour)
+            for one in self.bridge.record_overview("slow boat")["memories"]:
+                self.bridge.record_delete(one["memory"], one["tips"])
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc5_slow_note_reply_cannot_reopen_after_back(self):
+        ev = self.cdp.eval
+        self._need_notes()
+        self._click_menu("Memories")
+        self._click_menu("Notes")
+        ev("""(() => {
+            const api = pywebview.api, read = api.note_read;
+            api.note_read = async path => {
+                const result = await read(path);
+                await new Promise(done => { window.releaseNoteReply = done; });
+                window.noteReplyReleased = true;
+                return result;
+            };
+        })()""")
+        try:
+            self._press_bulk(".note-folder-group button.row")
+            self._wait_for("Boolean(window.releaseNoteReply)")
+            self._window_history_key()
+            self._wait_for("Boolean(document.getElementById('q'))")
+            self._window_history_key(forward=True)
+            self._wait_for("Boolean(document.getElementById('note-q'))")
+            ev("window.releaseNoteReply()")
+            self._wait_for("window.noteReplyReleased && Boolean(document.getElementById('note-q'))")
+            self.assertFalse(ev("Boolean(document.querySelector('.note-read'))"))
+        finally:
+            ev("(window.releaseNoteReply?.(), delete pywebview.api.note_read)")
+
+    def test_zz_folder_settings_from_help_and_move_preview(self):
+        self._click_menu("Help and support")
+        self.cdp.eval("""document.querySelector('a[href="#your-aikb-folder"]').click()""")
+        self._wait_for("document.querySelector('#your-aikb-folder h2')?.textContent === 'Your AIKB folder'")
+        self.assertIn(str(self.ws), self.cdp.eval("document.querySelector('#your-aikb-folder').textContent"))
+        self.assertIn("Show folder", self.cdp.eval("document.querySelector('#your-aikb-folder').textContent"))
+
+        self.cdp.eval("document.getElementById('change-folder').click()")
+        self.assertTrue(self.cdp.eval("document.querySelector('input[name=folder-choice]').checked"))
+        try:
+            self.backend.set_backup_dialogs(lambda *_a, **_kw: [str(self.home)])
+            self.cdp.eval("document.getElementById('record-dialog-confirm').click()")
+            self._wait_for("document.querySelector('#record-dialog[open] #record-dialog-confirm')?.textContent === 'Move it'")
+            preview = self.cdp.eval("document.getElementById('record-dialog-text').textContent")
+            self.assertIn(str(self.ws), preview)
+            self.assertIn(str(self.home / self.ws.name), preview)
+            self.assertTrue(self.ws.exists())
+            target = str(self.home / self.ws.name)
+            self.cdp.eval(f"""window.pywebview.api.folder_run = async () => ({{
+                status: 'ok', path: {json.dumps(target)}, message: 'Reopen AIKB'
+            }})""")
+            self.cdp.eval("document.getElementById('record-dialog-confirm').click()")
+            self._wait_for("Boolean(document.getElementById('close-aikb'))")
+            completion = self.cdp.eval("document.getElementById('close-aikb').parentElement.textContent")
+            self.assertIn(target, completion)
+            self.assertIn("If you start AIKB or an assistant with a --workspace setting, change it there too.", completion)
+        finally:
+            self.backend.set_backup_dialogs(None)
 
     def test_01_friendly_names_inbox_and_undo_approval_copy_and_focus(self):
         # Opens on Inbox because proposals are waiting
@@ -683,11 +1729,12 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         self.assertIn("Undo", toast_text)
         self.assertNotIn("(no memory)", toast_text)
         self.assertNotIn("→", toast_text)
-        active_after_undo = self.cdp.eval("document.activeElement?.tagName")
-        self.assertNotEqual(active_after_undo, "BODY", "Focus should remain useful after Undo")
+        # the message comes first, then the list refreshes and gives the focus back
+        self._wait_for("document.activeElement?.tagName !== 'BODY'", desc="focus on a useful control after Undo")
 
     def test_02_draft_preserved_across_esc_reload_and_underlying_change(self):
         self._click_menu("Memories")
+        self._wait_for("Boolean(document.querySelector('button.row'))", desc="the list")
         self._wait_for("Boolean(document.querySelector('button.row'))", desc="memory list rows")
         # Pick the first non-disputed (editable) memory deterministically
         first_mem = next(m for m in self.bridge.record_overview()["memories"] if m["value"] is not None)
@@ -705,8 +1752,7 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
             "[...document.querySelectorAll('.top button')].some(b => b.textContent.includes('Edit'))",
             desc="Edit button on open memory",
         )
-        active_open = self.cdp.eval("document.activeElement?.tagName")
-        self.assertNotEqual(active_open, "BODY", "Opening a memory should set keyboard focus")
+        self._wait_for("document.activeElement?.tagName !== 'BODY'", desc="Opening a memory should set keyboard focus")
 
         # Click Edit and type unsaved text
         self.cdp.eval("[...document.querySelectorAll('.top button')].find(b => b.textContent.includes('Edit')).click()")
@@ -777,7 +1823,7 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         self._wait_for("document.getElementById('editor-input') === null", desc="exited edit mode")
         self.cdp.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
         self._wait_for("Boolean(document.querySelector('button.row.on'))", desc="back on memory list")
-        self.assertTrue(self.cdp.eval("document.activeElement?.classList.contains('row')"))
+        self._wait_for("Boolean(document.activeElement?.classList.contains('row'))", desc="focus on the row")
 
     def test_03_real_total_j_paging_short_dates_and_settle_screen(self):
         self._click_menu("Memories")
@@ -862,9 +1908,14 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
 
     def test_06_adding_a_first_memory(self):
         ev = self.cdp.eval
-        self._click_menu("Memories")
-        ev("[...document.querySelectorAll('.top button')].find(b => b.textContent.includes('Add')).click()")
-        self._wait_for("Boolean(document.getElementById('add-text'))")
+        overview = self.bridge.record_overview
+        with patch.object(self.bridge, "record_overview", lambda *a: time.sleep(.5) or overview(*a)):  # the list comes late
+            self._click_menu("Memories")
+            ev("[...document.querySelectorAll('.top button')].find(b => b.textContent.includes('Add')).click()")
+            self._wait_for("Boolean(document.getElementById('add-text'))")
+            ev("window.sameBox = document.getElementById('add-text')")
+            time.sleep(.9)
+            self.assertTrue(ev("window.sameBox === document.getElementById('add-text')"))
         ev("(document.getElementById('add-scope').value = 'personal', document.getElementById('add-scope').dispatchEvent(new Event('change')))")
         self.assertIn("I prefer short answers", ev("document.getElementById('add-text').placeholder"))
         self.assertIn("Claude Code", ev("document.getElementById('add-who').textContent"))
@@ -889,10 +1940,10 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
 
     def test_99_connected_is_not_the_same_as_allowed(self):
         """Last, because it saves access and the tests share one window."""
-        ev, box = self.cdp.eval, '#who-sees [data-assistant=\\"opencode\\"]'
+        ev, box = self.cdp.eval, '#harnesses [data-assistant=\\"opencode\\"]'
         ev("""(window.realApi = pywebview.api, pywebview.api = new Proxy({}, {get: (_, m) => async (...a) => m === 'harness_list'
             ? {status: 'ok', harnesses: [{id: 'opencode', name: 'OpenCode', state: 'connected', can_connect: true, note: ''}]} : window.realApi[m](...a)}), 1)""")
-        said = "Boolean(document.querySelector('[data-harness=opencode] .harness-access'))"
+        said = "Boolean(document.querySelector('[data-harness=opencode] .harness-access[data-no-access=yes]'))"
         def allow(ticked):
             ev("""(() => { const box = document.querySelector("%s"), pick = box.querySelector('select');
                 pick.value = 'read-only'; pick.dispatchEvent(new Event('change'));
@@ -918,6 +1969,7 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
                 Path(os.environ["AIKB_TEST_PICTURES"], "all.png").write_bytes(__import__("base64").b64decode(self.cdp.call("Page.captureScreenshot", {"captureBeyondViewport": True})["data"]))
             press("Save access")
             self._wait_for("!" + said)
+            ev("document.querySelector('[data-harness=opencode] .harness-access').open = true")
             press("Remove access")
             self._wait_for(said)
         finally:
@@ -1227,6 +2279,50 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         if previous:
             self._click_menu(previous)
 
+    def test_memory_source_opens_a_note_and_can_be_checked_again(self):
+        path = self.ws / "browser-source.md"
+        original = b"# Source note\nThe first wording.\n"
+        path.write_bytes(original)
+        source = dict(note=path.name, revision=hashlib.sha256(original).hexdigest())
+        memory = memory_store.add(self.ws, "personal", "Keep a green sketchbook", source=source)
+        previous = self.cdp.eval("document.querySelector('#menu [aria-current=page] b')?.textContent")
+        ev = self.cdp.eval
+
+        def open_memory():
+            self._click_menu("Memories")
+            self._wait_for("Boolean(document.getElementById('q'))")
+            ev("""(() => {
+                const q = document.getElementById('q');
+                q.value = 'Keep a green sketchbook';
+                q.dispatchEvent(new Event('input'));
+            })()""")
+            self._wait_for("""(() => {
+                const row = [...document.querySelectorAll('.row-text')].find(
+                    el => el.textContent === 'Keep a green sketchbook');
+                if (!row) return false;
+                row.click();
+                return true;
+            })()""")
+            self._wait_for("document.querySelector('.read')?.textContent.includes('From: browser-source.md')")
+
+        try:
+            path.write_text("# Source note\nThe second wording.\n", encoding="utf-8")
+            open_memory()
+            self._wait_for("document.querySelector('.read')?.textContent.includes('Its note changed. Check it again.')")
+            self._press_bulk(".read button", "Still right")
+            self._wait_for("!document.querySelector('.read')?.textContent.includes('Its note changed. Check it again.')")
+            self._press_bulk(".read button", "Open note")
+            self._wait_for("document.querySelector('.body')?.textContent.includes('The second wording.')")
+            path.unlink()
+            open_memory()
+            self._wait_for("document.querySelector('.read')?.textContent.includes('The original is no longer there.')")
+        finally:
+            path.unlink(missing_ok=True)
+            detail = self.bridge.record_history(memory)
+            if detail.get("value") is not None:
+                self.bridge.record_delete(memory, detail["tips"])
+            self._restore_bulk_window(previous, "aikb-memory-sort", ev("localStorage.getItem('aikb-memory-sort')"))
+
     def test_12_memories_select_all_across_pages_move_and_undo(self):
         ev = self.cdp.eval
         previous = ev("document.querySelector('#menu [aria-current=page] b')?.textContent")
@@ -1265,21 +2361,18 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
                 self._wait_for("document.getElementById('mem-selected-count')?.textContent === '3 selected'")
                 if os.environ.get("AIKB_TEST_PICTURES"):
                     Path(os.environ["AIKB_TEST_PICTURES"], "mem.png").write_bytes(__import__("base64").b64decode(self.cdp.call("Page.captureScreenshot")["data"]))
-                self._press_bulk(".mem-selection button", "Move to…")
-                self._wait_for("Boolean(document.querySelector('#record-dialog[open] select'))")
-                ev("""(() => {
-                    const select = document.querySelector('#record-dialog select');
-                    select.value = 'personal';
-                    select.dispatchEvent(new Event('change'));
-                })()""")
-                self._wait_for("document.getElementById('record-dialog-text')?.textContent.includes('Personal')")
+                self._press_bulk(".mem-selection button", "Tags and scopes…")
+                self._wait_for("Boolean(document.querySelector('#record-dialog[open] .label-editor'))")
+                self._tick("Personal")
+                self._tick("Work")
+                self._wait_for("document.getElementById('record-dialog-text').textContent.includes('of these.') || document.getElementById('record-dialog-text').textContent.includes('stays the same')")
                 overview = self.bridge.get_overview
                 with patch.object(self.bridge, "get_overview", lambda *a: time.sleep(1) or overview(*a)):  # a slow computer
-                    self._press_bulk("#record-dialog[open] button[value=confirm]", "Move")
-                    self._wait_for("document.getElementById('toast')?.textContent.includes('3 moved.')")
+                    self._press_bulk("#record-dialog[open] button[value=confirm]", "Save")
+                    self._wait_for("document.getElementById('toast')?.textContent.includes('3 changed.')")
                     self.assertEqual({m["scope"] for m in self.bridge.record_overview("Bulk browser ink")["memories"]}, {"personal"})
-                    self._press_bulk("#toast button", "Undo")  # while the list still refreshes
-                self._wait_for("document.getElementById('toast')?.textContent.includes('3 put back.')")
+                    self._press_bulk("#toast button", "UndoZ")  # while the list still refreshes
+                self._undo_labels()
                 self.assertEqual({m["scope"] for m in self.bridge.record_overview("Bulk browser ink")["memories"]}, {"work"})
         finally:
             try:
@@ -1597,6 +2690,219 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         self.assertNotIn("undefined", said)
         self.assertNotIn("Restored", said)
 
+    def _with_update_window(self, **options):
+        from tests import window_demo
+
+        cls = type(self)
+        before = cls.demo_updates
+        drafts = self.cdp.eval("Object.entries(sessionStorage).filter(([key]) => key.startsWith('aikb_drafts:'))")
+        clear = "Object.keys(sessionStorage).filter(key => key.startsWith('aikb_drafts:')).forEach(key => sessionStorage.removeItem(key))"
+
+        def restore():
+            cls.demo_updates = before
+            self.cdp.eval(clear)
+            self.cdp.eval(json.dumps(drafts) + ".forEach(([key, value]) => sessionStorage.setItem(key, value))")
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+        self.addCleanup(restore)
+        self.cdp.eval(clear)
+        cls.demo_updates = window_demo.DemoUpdates(**options)
+        self.cdp.call("Page.reload")
+        self._wait_ready()
+        return cls.demo_updates
+
+    def _update_click(self, name):
+        self._wait_for(f"""(() => {{
+            const button = document.getElementById('updates-{name}');
+            if (!button || button.hidden || button.disabled) return false;
+            button.click();
+            return true;
+        }})()""")
+
+    def test_update_offer_depends_on_install_capability(self):
+        fake = self._with_update_window(newer=True)
+        self._click_menu("Help and support")
+        self._wait_for("document.querySelector('#updates-open:not([hidden])')?.textContent === 'Open the download page'")
+        self.assertTrue(self.cdp.eval("document.getElementById('updates-install').hidden"))
+        fake.can_install = True
+        self._update_click("look")
+        self._wait_for("document.querySelector('#updates-install:not([hidden])')?.textContent === 'Update now'")
+        self.assertEqual(self.cdp.eval("document.querySelector('#updates-open:not([hidden])')?.textContent"), "What's new")
+        self.assertIn("download it, close, and open again", self.cdp.eval("document.getElementById('updates-answer').textContent"))
+
+    def test_update_progress_then_automatic_restart(self):
+        fake = self._with_update_window(can_install=True, newer=True)
+        self._click_menu("Help and support")
+        self._update_click("install")
+        self._wait_for("document.querySelector('#updates-progress:not([hidden])')?.value === 34000000")
+        self.assertEqual(self.cdp.eval("document.getElementById('updates-progress-label').textContent"),
+                         "Downloading AIKB 9.0.0: 34 of 120 MB")
+        fake.job = dict(step="check")
+        self._wait_for("document.getElementById('updates-answer')?.textContent === 'Checking the download'")
+        fake.job = dict(step="ready")
+        self._wait_for("Boolean(document.querySelector('#updates-restart:disabled'))")
+        self.assertTrue(fake.restarted.wait(5))
+        self.assertEqual(fake.calls.count("updates_install_restart"), 1)
+
+    def test_update_restart_asks_before_losing_unsaved_memory(self):
+        fake = self._with_update_window(can_install=True, newer=True)
+        self._click_menu("Help and support")
+        self._update_click("install")
+        self._wait_for("document.getElementById('updates-progress')?.value === 34000000")
+        self._click_menu("Memories")
+        self._press_bulk("[data-focus=add-btn]")
+        self._wait_for("Boolean(document.getElementById('add-text'))")
+        self.cdp.eval("""(() => {
+            const box = document.getElementById('add-text');
+            box.value = 'Unsaved memory for the updater test';
+            box.dispatchEvent(new Event('input'));
+        })()""")
+        fake.job = dict(step="ready")
+        self._click_menu("Help and support")
+        self._wait_for("!(document.getElementById('updates-restart')?.hidden ?? true)")
+        self.assertIn("AIKB will close and reopen" if os.name == "nt" else "AIKB closes and opens again",
+                      self.cdp.eval("document.getElementById('updates-answer').textContent"))
+        self.assertNotIn("updates_install_restart", fake.calls)
+        self._update_click("restart")
+        self._wait_for("Boolean(document.querySelector('#record-dialog[open]'))")
+        self.assertIn("will be lost", self.cdp.eval("document.getElementById('record-dialog-text').textContent"))
+        self.cdp.eval("document.getElementById('record-dialog').close('cancel')")
+        self._wait_for("!document.querySelector('#record-dialog[open]')")
+        self.assertNotIn("updates_install_restart", fake.calls)
+        fake.restart_error = "The helper could not start."
+        self._update_click("restart")
+        self.cdp.eval("document.getElementById('record-dialog-confirm').click()")
+        self._wait_for("document.getElementById('updates-answer')?.textContent === 'The helper could not start.'")
+        self.assertTrue(self.cdp.eval("Boolean(document.querySelector('#updates-restart:not([disabled], [hidden])'))"))
+
+    def test_update_error_and_cancel_allow_retry(self):
+        fake = self._with_update_window(can_install=True, newer=True)
+        self._click_menu("Help and support")
+        self._update_click("install")
+        self._wait_for("document.getElementById('updates-progress')?.value === 34000000")
+        fake.job = dict(step="error", message="The download could not be checked.")
+        self._wait_for("document.getElementById('updates-answer')?.textContent === 'The download could not be checked.'")
+        self.assertEqual(self.cdp.eval("document.querySelector('#updates-open:not([hidden])')?.textContent"), "Open the download page")
+        self._update_click("install")
+        self._update_click("cancel")
+        self._wait_for("document.getElementById('updates-answer')?.textContent === 'The update was cancelled.'")
+        self.assertTrue(self.cdp.eval("Boolean(document.querySelector('#updates-install:not([hidden])'))"))
+        self.assertEqual(self.cdp.eval("document.querySelector('#updates-open:not([hidden])')?.textContent"), "Open the download page")
+
+    def test_update_progress_keeps_running_away_from_help(self):
+        fake = self._with_update_window(can_install=True, newer=True)
+        self._click_menu("Help and support")
+        self._update_click("install")
+        self._wait_for("document.getElementById('updates-progress')?.value === 34000000")
+        self._click_menu("Settings")
+        fake.job = dict(step="download", done=56_000_000, total=0)
+        polls = fake.calls.count("updates_install_state")
+        deadline = time.monotonic() + 5
+        while fake.calls.count("updates_install_state") == polls and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertGreater(fake.calls.count("updates_install_state"), polls)
+        self._click_menu("Help and support")
+        self._wait_for("document.querySelector('#updates-progress-label:not([hidden])')?.textContent === 'Downloading AIKB 9.0.0: 56 MB'")
+        self.assertFalse(self.cdp.eval("document.getElementById('updates-progress').hasAttribute('value')"))
+        self._update_click("cancel")
+        self._wait_for("document.getElementById('updates-answer')?.textContent === 'The update was cancelled.'")
+        polls = fake.calls.count("updates_install_state")
+        time.sleep(.65)
+        self.assertEqual(fake.calls.count("updates_install_state"), polls)
+
+    def test_update_result_toast_once_per_window(self):
+        from aikb_app import VERSION
+
+        for result, words in (
+            ("updated", f"AIKB was updated to {VERSION}. Restart Claude, Codex and your other assistants so they use it too."),
+            ("failed", f"AIKB could not install the update. You still have {VERSION}."),
+        ):
+            with self.subTest(result=result):
+                fake = self._with_update_window(result=result)
+                self._wait_for(f"document.querySelector('#toast:not([hidden]) span')?.textContent === {json.dumps(words)}")
+                self.cdp.eval("document.getElementById('toast').hidden = true")
+                asked = fake.calls.count("updates_install_state")  # the page before the reload may have asked too
+                self._click_menu("Help and support")
+                self._click_menu("Settings")
+                self.assertTrue(self.cdp.eval("document.getElementById('toast').hidden"))
+                self.assertEqual(fake.calls.count("updates_install_state"), asked)
+
+    def test_restart_notice_updates_and_can_be_dismissed(self):
+        from aikb_app import restart_hint
+        computer = self.backend.computer
+        hints = patch.object(restart_hint, "_folder", return_value=self.home / "test-restart-hints")
+        hints.start()
+        self.addCleanup(hints.stop)
+        restart_hint.changed(computer, "opencode")
+        restart_hint.changed(computer, "codex")
+        self._click_menu("Memories")
+        self._wait_for("document.querySelector('[data-restart]')?.textContent.includes('Restart Codex and OpenCode to finish')")
+        restart_hint.clear(None, "codex", started=time.time_ns())
+        self._wait_for("document.querySelector('[data-restart]')?.textContent.includes('Restart OpenCode to finish')")
+        self._click_menu("Assistants")
+        row = """document.querySelector('[data-restart="opencode"]')"""
+        self._wait_for(row + "?.textContent.includes('Restart OpenCode to finish')")
+        self.cdp.eval(row + ".querySelector('button').click()")
+        self._wait_for(row + "?.textContent === ''")
+        self.assertEqual(self.backend.restart_hints()["waiting"], [])
+
+    def test_claude_permission_requires_a_click_and_can_be_removed(self):
+        from aikb_app import tool_permission, harnesses
+        computer = self.backend.computer
+        h = harnesses.BY_ID["claude-code"]
+        mcp = computer.file(h)
+        mcp.write_text(harnesses.snippet(h, computer.command(h.id)), encoding="utf-8")
+        self.addCleanup(mcp.unlink, missing_ok=True)
+        settings = computer.file(tool_permission.SETTINGS["claude-code"][0])
+        self.addCleanup(settings.unlink, missing_ok=True)
+        self._click_menu("Memories")
+        self._click_menu("Assistants")
+        row = """document.querySelector('[data-harness="claude-code"]')"""
+        stop = f"[...({row}?.querySelectorAll('button') || [])].find(b => b.textContent === 'Stop asking for AIKB')"
+        self._wait_for(f"Boolean({stop})")
+        self.assertFalse(settings.exists())
+        self.cdp.eval(f"({stop}).click()")
+        details = row + "?.querySelector('details.harness-line')"
+        self._wait_for(details + "?.textContent.includes('Claude Code can use AIKB without asking')")
+        self.assertFalse(self.cdp.eval(details + ".open"))
+        self.assertEqual(json.loads(settings.read_bytes())["permissions"]["allow"], [tool_permission.SETTINGS["claude-code"][1]])
+        self.cdp.eval(details + ".querySelector('summary').click()")
+        self.cdp.eval(details + ".querySelector('button').click()")
+        self._wait_for(f"Boolean({stop})")
+        self.assertEqual(json.loads(settings.read_bytes())["permissions"]["allow"], [])
+
+    def test_connection_permission_checkbox_starts_checked_and_can_be_unticked(self):
+        from aikb_app import harnesses, tool_permission
+        computer = self.backend.computer
+        h = harnesses.BY_ID["claude-code"]
+        mcp = computer.file(h)
+        settings = computer.file(tool_permission.SETTINGS[h.id][0])
+        self.addCleanup(mcp.unlink, missing_ok=True)
+        self.addCleanup(settings.unlink, missing_ok=True)
+
+        def save_connection(app, _args):
+            mcp.write_text(harnesses.snippet(app, computer.command(app.id)), encoding="utf-8")
+
+        with patch.object(computer, "program", side_effect=lambda app: app.program if app == h else None), \
+                patch.object(computer, "run", side_effect=save_connection):
+            self._click_menu("Memories")
+            self._click_menu("Assistants")
+            row = """document.querySelector('[data-harness="claude-code"]')"""
+            connect = f"[...({row}?.querySelectorAll('button') || [])].find(b => b.textContent === 'Connect')"
+            self._wait_for(f"Boolean({connect})")  # the list from before may still be there for a moment
+            self.cdp.eval(f"({connect}).click()")
+            panel = row + ".querySelector('.harness-panel')"
+            check = panel + "?.querySelector(':scope > label input')"
+            self._wait_for(check + "?.checked")
+            self.assertIn(str(mcp), self.cdp.eval(panel + ".textContent"))
+            self.assertIn(str(settings), self.cdp.eval(panel + ".textContent"))
+            self.assertEqual(self.cdp.eval(panel + ".querySelectorAll('details:not([open]) pre').length"), 2)
+            self.cdp.eval(check + ".click()")
+            self.cdp.eval(panel + ".querySelector('button.go').click()")
+            self._wait_for(row + "?.querySelector('.pill').textContent === 'Connected'")
+            self.assertFalse(settings.exists())
+
     def test_05_connect_an_app(self):
         def press(selector, text):
             self.assertTrue(self.cdp.eval("""(() => {
@@ -1617,19 +2923,33 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         wait(pill + " === 'Not connected'")
         choice = "document.querySelector('[data-assistant=\"antigravity\"] select').value"
         self.cdp.eval(choice + " = 'read-only'")
+        self.cdp.eval("document.querySelector('[data-assistant=\"antigravity\"] select').dispatchEvent(new Event('change', { bubbles: true }))")
         press(row, "Connect")
         wait("document.querySelector('%s pre')?.textContent.includes('aikb')" % row)
         self.assertNotIn("aikb", opencode.read_text(encoding="utf-8"))  # looking changes nothing
         self.assertEqual(self.cdp.eval(choice), "read-only")  # nor does it lose a choice not saved yet
         self.cdp.eval("document.querySelector('[data-assistant=\"antigravity\"] select').dispatchEvent(new Event('change'))")
         self.cdp.eval("document.querySelector('[data-assistant=\"antigravity\"] input[type=checkbox]').click()")
-        press(row, "Add to OpenCode")
+        self.cdp.eval("""(() => {
+            const search = document.getElementById('test-query');
+            search.value = 'draft search';
+            search.dispatchEvent(new Event('input'));
+            search.focus();
+            search.setSelectionRange(2, 5);
+            [...document.querySelectorAll('[data-harness=opencode] button')]
+                .find(b => b.textContent === 'Add to OpenCode').click();
+        })()""")
         wait(pill + " === 'Connected'")
-        # Connected is not enough: the row says so, and leads to the choice
+        self.assertEqual(self.cdp.eval("""(() => {
+            const search = document.getElementById('test-query');
+            return [document.activeElement === search, search.value, search.selectionStart, search.selectionEnd];
+        })()"""), [True, "draft search", 2, 5])
+        self.assertFalse(self.cdp.eval("document.querySelector(" + json.dumps(row) + ").textContent.includes('Stop asking for AIKB')"))
+        # The access editor is already expanded in the connected row.
         if os.environ.get("AIKB_TEST_PICTURES"):
             Path(os.environ["AIKB_TEST_PICTURES"], "access.png").write_bytes(__import__("base64").b64decode(self.cdp.call("Page.captureScreenshot", {"captureBeyondViewport": True})["data"]))
-        press(row, "Choose what it may see")
-        wait("document.activeElement === document.querySelector('#who-sees [data-assistant=\"opencode\"] select')")
+        self.assertTrue(self.cdp.eval("document.querySelector('[data-harness=opencode] .harness-access').open"))
+        self.assertEqual(self.cdp.eval("document.querySelectorAll('[data-assistant=opencode]').length"), 1)
         self.assertEqual(self.cdp.eval(choice), "read-only")  # also when the page is drawn again
         self.assertTrue(self.cdp.eval("document.querySelector('[data-assistant=\"antigravity\"] input[type=checkbox]').checked"))
         self.assertTrue(self.cdp.eval("Boolean(document.querySelector('#other-assistants [data-assistant=\"vscode\"]'))"))  # connected by hand in one project
@@ -1657,6 +2977,13 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         wait("[...document.querySelectorAll('%s button')].some(b => b.textContent === 'Add this line')" % line)
         self.assertEqual(own.read_text(encoding="utf-8"), "Mine.\n")
         # What they are told: the person's own words go into each connected app's own instructions
+        def written(words):  # the button is also disabled while it saves, so look at the file
+            for _ in range(100):
+                if words in own.read_text(encoding="utf-8"):
+                    return
+                time.sleep(0.05)
+            self.fail(words)
+
         def write(text):
             self.cdp.eval("(document.getElementById('told-words').value = %s, document.getElementById('told-words').dispatchEvent(new Event('input')))" % json.dumps(text))
         def picture(name):
@@ -1677,8 +3004,8 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         self.assertTrue(self.cdp.eval("document.querySelector('.told').textContent.includes('Gemini CLI reads the same file even without an AIKB connection.')"))
         write("<b>Say when you looked in AIKB.</b>")
         press("#main", "Save")
-        wait("document.querySelector('#told-words')?.value.startsWith('<b>') && document.querySelector('.told .btn.go').disabled")
-        self.assertIn("Say when you looked", own.read_text(encoding="utf-8"))
+        wait("document.querySelector('#told-words')?.value.startsWith('<b>') && document.querySelector('.told .btn.go').disabled && !document.querySelector('[data-focus=scope-add]').disabled")
+        written("Say when you looked")
         picture("told-app")
         own.write_text("Mine.\n", encoding="utf-8")
         press(".told-tabs", "All assistants")
@@ -1687,8 +3014,8 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         wait("document.querySelectorAll('.told-step').length === 4")
         wait("document.querySelector('.told').textContent.includes('Save them again') && !document.querySelector('.told .btn.go').disabled")
         press("#main", "Save")
-        wait("document.querySelector('.told .btn.go').disabled")
-        self.assertIn("Say when you looked", own.read_text(encoding="utf-8"))
+        wait("document.querySelector('.told .btn.go').disabled && !document.querySelector('[data-focus=scope-add]').disabled")
+        written("Say when you looked")
 
         # A partial save leaves the same text available to retry after the file is fixed.
         from aikb_app.own_words import BEGIN
@@ -1700,13 +3027,13 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
              "!document.querySelector('.told .btn.go').disabled")
         own.write_text("Mine.\n", encoding="utf-8")
         press("#main", "Save")
-        wait("document.querySelector('.told .btn.go').disabled")
-        self.assertIn("Retry these words.", own.read_text(encoding="utf-8"))
+        wait("document.querySelector('.told .btn.go').disabled && !document.querySelector('[data-focus=scope-add]').disabled")
+        written("Retry these words.")
         press(".told-tabs", "All assistants")
         wait("document.querySelector('#told-words')?.value === 'Keep answers short.'")
         write("")
         press("#main", "Save")
-        wait("document.querySelector('#told-words')?.value === '' && document.querySelector('.told .btn.go').disabled")
+        wait("document.querySelector('#told-words')?.value === '' && document.querySelector('.told .btn.go').disabled && !document.querySelector('[data-focus=scope-add]').disabled")
         self.assertNotIn("Keep answers short.", own.read_text(encoding="utf-8"))
         press("#main", "Back")
         wait("Boolean(document.getElementById('harnesses'))")
@@ -1720,6 +3047,192 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         wait("document.querySelector('#harness-more pre')?.textContent.includes('new-agent')")
         press("#harness-more", "Choose its access")
         wait("Boolean(document.querySelector('[data-assistant=\"new-agent\"]'))")
+
+    def _open_opencode_connection_panel(self):
+        path = self.home / ".config/opencode/opencode.json"
+        self.addCleanup(path.write_bytes, path.read_bytes())
+        self._click_menu("Memories")
+        self._click_menu("Assistants")
+        row = "document.querySelector('[data-harness=opencode]')"
+        connect = f"[...({row}?.querySelectorAll('button') || [])].find(b => b.textContent === 'Connect')"
+        self._wait_for(f"Boolean({connect})")
+        self.cdp.eval(f"({connect}).click()")
+        panel = row + "?.querySelector('.harness-panel')"
+        self._wait_for(f"Boolean({panel}?.querySelector('.harness-access-choice select'))")
+        self.assertEqual(self.cdp.eval(panel + ".querySelector('select').value"), "read-write")
+        self.assertFalse(self.cdp.eval(panel + ".querySelector('.harness-access-choice input:checked') !== null"))
+        return row, panel
+
+    def test_05_connect_panel_empty_gives_no_access_and_opens_the_editor(self):
+        row, panel = self._open_opencode_connection_panel()
+        before = self.backend.m1.get_grants()["assistants"].get("opencode")
+        self.cdp.eval(panel + ".querySelector('button.go').click()")
+        self._wait_for(row + "?.querySelector('.harness-access[open] [data-assistant=opencode]') !== null && "
+                       + row + "?.querySelector('.harness-access[open]')?.innerText.includes('OpenCode cannot read your memories or notes yet.')")
+        self.assertEqual(self.backend.m1.get_grants()["assistants"].get("opencode"), before)
+        self.assertEqual(self.cdp.eval("document.querySelectorAll('[data-assistant=opencode]').length"), 1)
+
+    def test_05_connect_panel_scope_gives_exactly_that_access_in_one_click(self):
+        row, panel = self._open_opencode_connection_panel()
+        self.addCleanup(self.backend.disconnect_assistant, "opencode")
+        self.cdp.eval(f"""[...{panel}.querySelectorAll('.check-inline')]
+            .find(l => l.textContent === 'Work').querySelector('input').click()""")
+        self.cdp.eval(panel + ".querySelector('button.go').click()")
+        details = row + "?.querySelector('.harness-access')"
+        self._wait_for(details + "?.querySelector('summary').textContent === 'What it may see: Read and suggest (Work)'")
+        self.assertFalse(self.cdp.eval(details + ".open"))
+        self.assertEqual(self.cdp.eval("document.querySelectorAll('[data-assistant=opencode]').length"), 1)
+        grant = self.backend.m1.get_grants()["assistants"]["opencode"]
+        self.assertEqual((grant["mode"], grant["domains"]), ("read-write", ["work"]))
+        self.cdp.eval(f"""(() => {{
+            const editor = {details};
+            editor.open = true;
+            [...editor.querySelectorAll('button')].find(b => b.textContent === 'Remove access').click();
+        }})()""")
+        self._wait_for(details + "?.dataset.noAccess === 'yes'")
+
+    def _open_antigravity_connection_panel(self, reconnect=False):
+        from aikb_app import always_line, harnesses, tool_permission
+        computer = self.backend.computer
+        h = harnesses.BY_ID["antigravity"]
+        mcp = computer.file(h)
+        permission = computer.file(tool_permission.SETTINGS[h.id][0])
+        instructions = computer.file(always_line._place(h))
+        for path in (mcp, permission, instructions):
+            if path.exists():
+                self.addCleanup(path.write_bytes, path.read_bytes())
+                path.unlink()
+            else:
+                self.addCleanup(path.unlink, missing_ok=True)
+        mcp.parent.mkdir(parents=True, exist_ok=True)
+        mcp.write_text("{}", encoding="utf-8")
+        old = self.backend.m1.get_grants()["assistants"].get(h.id)
+        if old:
+            self.addCleanup(self.backend.set_assistant_access, h.id, old["mode"], old["domains"], old.get("projects"))
+        self.backend.disconnect_assistant(h.id)
+        self.addCleanup(self.backend.disconnect_assistant, h.id)
+        if reconnect:
+            previous = [*computer.command(h.id), "--old-command"]
+            mcp.write_text(harnesses.snippet(h, previous), encoding="utf-8")
+            before = computer.before
+            old_command = patch.object(computer, "before", side_effect=lambda aid: previous if aid == h.id else before(aid))
+            old_command.start()
+            self.addCleanup(old_command.stop)
+            self.backend.set_assistant_access(h.id, "read-only", ["work"], None)
+
+        program = computer.program
+        def save_connection(app, _args):
+            mcp.write_text(harnesses.snippet(app, computer.command(app.id)), encoding="utf-8")
+        for mock in (patch.object(computer, "program", side_effect=lambda app: h.program if app == h else program(app)),
+                     patch.object(computer, "run", side_effect=save_connection)):
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.cdp.call("Page.reload")  # the window has not heard of the access taken away above
+        self._wait_for("Boolean(window.__aikbPreviewReady && document.querySelector('#menu button.mi'))")
+        self._click_menu("Memories")
+        self._click_menu("Assistants")
+        row = "document.querySelector('[data-harness=antigravity]')"
+        action = "Reconnect" if reconnect else "Connect"
+        connect = row + f"?.querySelector('button[aria-label=\"{action} Antigravity\"]')"
+        self._wait_for(f"Boolean({connect})")
+        self.cdp.eval(connect + ".click()")
+        panel = row + "?.querySelector('.harness-panel')"
+        self._wait_for(f"Boolean({panel}?.querySelector('button.go'))")
+        return row, panel, mcp, permission, instructions
+
+    def test_05_reconnect_has_one_access_picker_and_can_revoke_after_a_retry(self):
+        row, panel, mcp, _, _ = self._open_antigravity_connection_panel(reconnect=True)
+        self.assertTrue(self.cdp.eval(row + ".querySelector('.harness-access') === null"))
+        self.assertEqual(self.cdp.eval(panel + ".querySelector('select').value"), "read-only")
+        self.assertEqual(self.cdp.eval(panel + ".querySelector('.check-inline input:checked').parentElement.textContent"), "Work")
+        self.cdp.eval(f"""(() => {{
+            window.stalePanel = {panel};
+            const mode = stalePanel.querySelector('select');
+            mode.value = 'none';
+            mode.dispatchEvent(new Event('change'));
+        }})()""")
+        mcp.write_bytes(mcp.read_bytes() + b"\n")
+        self.cdp.eval(panel + ".querySelector('button.go').click()")
+        self._wait_for(f"!window.stalePanel.isConnected && Boolean({panel}?.contains(document.activeElement))")
+        self.assertEqual(self.cdp.eval(panel + ".querySelector('select').value"), "none")
+        self.cdp.eval(panel + ".querySelector('button.go').click()")
+        self._wait_for(row + "?.querySelector('.harness-access')?.dataset.noAccess === 'yes'")
+        self.assertEqual(self.backend.m1.get_grants()["assistants"]["antigravity"]["mode"], "none")
+
+    def test_05_reconnect_with_every_scope_cleared_revokes_access(self):
+        row, panel, _, _, _ = self._open_antigravity_connection_panel(reconnect=True)
+        self.cdp.eval(panel + ".querySelector('.harness-access-choice input:checked').click()")
+        self.cdp.eval(panel + ".querySelector('button.go').click()")
+        self._wait_for(row + "?.querySelector('.harness-access')?.dataset.noAccess === 'yes'")
+        grant = self.backend.m1.get_grants()["assistants"]["antigravity"]
+        self.assertEqual((grant["mode"], grant["domains"]), ("none", []))
+
+    def test_05_reconnect_reports_failed_access_removal(self):
+        row, panel, _, _, _ = self._open_antigravity_connection_panel(reconnect=True)
+        self.cdp.eval(panel + ".querySelector('.harness-access-choice input:checked').click()")
+        with patch.object(self.backend, "disconnect_assistant", return_value={"status": "error"}) as revoke:
+            self.cdp.eval(panel + ".querySelector('button.go').click()")
+            self._wait_for(f"!{panel} && document.querySelector('#toast').textContent.includes('could not remove its access')")
+            revoke.assert_called_once_with("antigravity")
+        self.assertEqual(self.backend.m1.get_grants()["assistants"]["antigravity"]["mode"], "read-only")
+
+    def test_05_antigravity_connects_with_everything_in_one_click(self):
+        from aikb_app import always_line
+        row, panel, _, permission, instructions = self._open_antigravity_connection_panel()
+        self.assertEqual(self.cdp.eval(panel + ".querySelectorAll(':scope > label input:checked').length"), 2)
+        self.assertTrue(self.cdp.eval(f"""[...{panel}.querySelectorAll('details:not([open]) pre')]
+            .some(pre => pre.textContent === {json.dumps(always_line.LINE)})"""))
+        self.cdp.eval(f"""(() => {{
+            const mode = {panel}.querySelector('select');
+            mode.value = 'read-write';
+            mode.dispatchEvent(new Event('change'));
+            [...{panel}.querySelectorAll('.check-inline')]
+                .find(l => l.textContent === 'Work').querySelector('input').click();
+        }})()""")
+        self.cdp.eval(panel + ".querySelector('button.go').click()")
+        self._wait_for(row + "?.querySelector('.harness-access summary')?.textContent.endsWith('(Work)')")
+        self.assertEqual(json.loads(permission.read_bytes())["permissions"]["allow"], ["mcp(aikb/*)"])
+        self.assertIn(always_line.LINE, instructions.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(self.backend.m1.get_grants()["assistants"]["antigravity"]["domains"], ["work"])
+        self.assertIn("Antigravity is connected. Restart it to finish.", self.cdp.eval("document.querySelector('#toast').textContent"))
+        self.cdp.call("Page.reload")  # the next test starts from the access given here
+        self._wait_ready()
+
+    def test_05_stale_connect_preview_keeps_all_choices(self):
+        row, panel, mcp, permission, instructions = self._open_antigravity_connection_panel()
+        self.cdp.eval(f"""(() => {{
+            window.stalePanel = {panel};
+            const mode = stalePanel.querySelector('select');
+            mode.value = 'read-only';
+            mode.dispatchEvent(new Event('change'));
+            [...stalePanel.querySelectorAll(':scope > label input')].forEach(input => input.click());
+            [...stalePanel.querySelectorAll('.check-inline')]
+                .find(l => l.textContent === 'Work').querySelector('input').click();
+        }})()""")
+        mcp.write_text('{"changed": true}', encoding="utf-8")
+        self.cdp.eval(panel + ".querySelector('button.go').click()")
+        self._wait_for(f"Boolean({panel}?.querySelector('button.go')) && !window.stalePanel.isConnected")
+        self.assertEqual(self.cdp.eval(panel + ".querySelector('select').value"), "read-only")
+        self.assertEqual(self.cdp.eval(panel + ".querySelectorAll(':scope > label input:checked').length"), 0)
+        self.assertEqual(self.cdp.eval(f"[...{panel}.querySelectorAll('.check-inline input:checked')].map(i => i.parentElement.textContent)"), ["Work"])
+        grant = self.backend.m1.get_grants()["assistants"]["antigravity"]
+        self.assertEqual((grant["mode"], grant["domains"]), ("none", []))
+        self.assertFalse(permission.exists())
+        self.assertFalse(instructions.exists())
+        self.cdp.eval(panel + ".querySelector('button.go').click()")
+        self._wait_for(row + "?.querySelector('.harness-access summary')?.textContent.endsWith('Read only (Work)')")
+        self.assertFalse(permission.exists())
+        finish = row + "?.querySelector('button[aria-label=\"Finish setup Antigravity\"]')"
+        self._wait_for(f"Boolean({finish})")
+        setup_text = self.cdp.eval(f"({finish}).nextElementSibling.innerText")
+        self.assertIn("Lets Antigravity use AIKB without asking each time", setup_text)
+        self.assertIn(str(instructions), setup_text)
+        self.assertTrue(self.cdp.eval(row + ".querySelector('details:not([open]) .harness-line') !== null"))
+        self.cdp.eval(finish + ".click()")
+        self._wait_for(row + "?.textContent.includes('Told to look in AIKB when it matters')")
+        self.assertEqual(json.loads(permission.read_bytes())["permissions"]["allow"], ["mcp(aikb/*)"])
+        grant = self.backend.m1.get_grants()["assistants"]["antigravity"]
+        self.assertEqual((grant["mode"], grant["domains"]), ("read-only", ["work"]))
 
     def test_04_assistants_screen_and_sync_screen(self):
         self._click_menu("Assistants")

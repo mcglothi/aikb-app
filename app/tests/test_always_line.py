@@ -48,6 +48,15 @@ class Line(test_harnesses.Base):
         self.assertIsNone(self.row("gemini-cli"))  # not measured, so not offered
         self.assertFalse(self.file.exists())  # looking changes nothing
 
+    def test_connect_preview_offers_only_a_missing_required_line(self):
+        with unittest.mock.patch.object(self.owner.computer, "program", side_effect=lambda h: h.program):
+            preview = self.owner.harness_preview("antigravity")
+            self.assertEqual(preview["line"], dict(state="missing", text=al.LINE, file=str(self.file), also=[]))
+            self.assertNotIn("line", self.owner.harness_preview("gemini-cli"))
+            for text in (al.LINE, "- " + al.LINE):
+                self.have(text.encode())
+                self.assertNotIn("line", self.owner.harness_preview("antigravity"))
+
     def test_add_and_take_out_leave_the_rest_byte_for_byte(self):
         self.on("antigravity")
         for raw in (b"", b"# Mine\n\n- Be brief. \xc3\xa9\n", b"# Mine\r\n- Be brief.\r\n", b"# Mine\n\n\n", b"Mine", b"\xef\xbb\xbf", b"a\r\nb\r", "a\u2028".encode(), b"a\r\nb"):
@@ -64,6 +73,21 @@ class Line(test_harnesses.Base):
             back = self.file.read_bytes()  # nothing of theirs is gone. A last line without an end has one now
             self.assertTrue(back.startswith(raw))
             self.assertIn(back[len(raw):], (b"",) if raw.endswith(b"\n") or not raw else (b"\n", b"\r\n"))
+
+    def test_restart_hints_follow_changes_to_shared_instructions(self):
+        self.on("antigravity", "gemini-cli")
+        self.owner.harness_line("antigravity", True)
+        pending = self.owner.restart_hints()["waiting"]
+        self.assertEqual({row["id"] for row in pending}, {"antigravity", "gemini-cli"})
+        self.owner.restart_dismiss(pending)
+        self.owner.harness_line("antigravity", True)
+        self.assertEqual(self.owner.restart_hints()["waiting"], [])
+        self.owner.harness_line("antigravity", False)
+        pending = self.owner.restart_hints()["waiting"]
+        self.assertEqual({row["id"] for row in pending}, {"antigravity", "gemini-cli"})
+        self.owner.restart_dismiss(pending)
+        self.owner.harness_line("antigravity", False)
+        self.assertEqual(self.owner.restart_hints()["waiting"], [])
 
     def test_an_end_they_took_off(self):
         self.on("antigravity")
@@ -111,6 +135,22 @@ class Line(test_harnesses.Base):
         hs.disconnect = gone
         self.addCleanup(setattr, hs, "disconnect", real)
         self.assertEqual(self.owner.harness_disconnect("antigravity")["message"], "Removed. Its line about AIKB is gone too.")
+
+    def test_disconnect_keeps_only_connected_shared_reader_reminders(self):
+        self.on("antigravity", "gemini-cli")
+        self.owner.harness_line("antigravity", True)
+
+        def removed(app, computer):
+            computer.file(hs.BY_ID[app]).write_text("{}", encoding="utf-8")
+            return dict(status="ok", message="Removed.")
+
+        with unittest.mock.patch.object(hs, "disconnect", side_effect=removed):
+            self.owner.harness_disconnect("antigravity")
+            self.assertEqual([row["id"] for row in self.owner.restart_hints()["waiting"]], ["gemini-cli"])
+            self.on("antigravity")
+            removed("gemini-cli", self.owner.computer)  # the person disconnected it outside AIKB
+            self.owner.harness_disconnect("antigravity")
+            self.assertEqual(self.owner.restart_hints()["waiting"], [])
 
     def test_files_aikb_must_not_change(self):
         self.on("antigravity")

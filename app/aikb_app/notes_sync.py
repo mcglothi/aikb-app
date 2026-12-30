@@ -5,7 +5,7 @@ Notes and memories are both first-class. AIKB commits memories by itself; a note
 import os
 from pathlib import Path
 
-from aikb_app import app_settings, filelock, memory_store, record_sync
+from aikb_app import app_settings, filelock, memory_store, platform_dirs, record_sync
 from aikb_app.backup_window import _backup_action
 from aikb_app.m1.screening import SECRET_PATTERNS
 from aikb_app.record_sync import ATTRIBUTES, Stop
@@ -78,7 +78,11 @@ def look(root):
             raise Stop("upgrading")
         store, repo = memory_store._store(root), record_sync._Repo(root)
         with memory_store._app_lock(store.local, wait=True):
-            record_sync.finish_merge(repo, store)
+            try:
+                platform_dirs.require_save(root)
+                record_sync.finish_merge(repo, store)
+            except platform_dirs.WorkspaceChanged:
+                pass
         changes, left = _changes(repo)
         names = sorted(changes, key=lambda path: (not _is_note(path), path))
         files = []
@@ -112,6 +116,7 @@ def save(root, chosen):
             raise Stop("upgrading")
         store, repo = memory_store._store(root), record_sync._Repo(root)
         with memory_store._app_lock(store.local, wait=True):
+            platform_dirs.require_save(root)
             if not repo.branch():
                 raise Stop("no_branch")
             record_sync.finish_merge(repo, store)

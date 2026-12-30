@@ -14,7 +14,7 @@ import re
 import subprocess
 import tempfile
 
-from aikb_app import archive, filelock, note_cache, platform_dirs
+from aikb_app import archive, filelock, memory_store, messages, note_cache, platform_dirs, restart_hint
 from aikb_app.harnesses import Harness, Refused, _action, _read, _save
 from aikb_app.legacy_guard import install as guard
 from aikb_app.old_guide_lines import KNOWN
@@ -235,7 +235,8 @@ class Folder:
 
     def __init__(self, root):
         self.root = Path(root).resolve()
-        self.tag = "-" + hashlib.sha256(str(self.root).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        self.origin = memory_store.local_origin(self.root)
+        self.tag = "-" + hashlib.sha256(str(self.origin).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
     def file(self, h):
         return self.root / h.file
@@ -250,8 +251,9 @@ class Folder:
         return str(self.file(h))  # read() refuses links
 
     def save(self, h, raw, new):
-        self.read(h)
-        _save(self.file(h), raw, new)
+        with messages._locked(self.root):
+            self.read(h)
+            _save(self.file(h), raw, new, make_parent=False)
 
 
 def _guide(h):
@@ -275,6 +277,8 @@ def _sum(raw):
 
 def _kept(real, computer):
     """Where AIKB keeps what it took out of this file. `real` is the file itself: a link may point to another one later."""
+    if isinstance(computer, Folder):
+        real = computer.origin / Path(real).relative_to(computer.root)
     return platform_dirs.state_dir() / "old-instructions" / (hashlib.sha256(f"{computer.tag}\0{real}".encode("utf-8", "surrogatepass")).hexdigest()[:32] + ".json")
 
 
@@ -410,6 +414,8 @@ class GuideOwner:
         except BaseException:
             _keep(path, steps, h.name, real)
             raise
+        if not isinstance(computer, Folder):
+            restart_hint.changed(computer, h.id.removesuffix("-instructions"))
         return dict(status="ok", message=f"Took the old lines out of {h.name}. New chats use the new version.")
 
     @_action
@@ -428,6 +434,8 @@ class GuideOwner:
         computer.save(h, raw, was)
         with suppress(OSError):
             _keep(path, [])
+        if was != raw and not isinstance(computer, Folder):
+            restart_hint.changed(computer, h.id.removesuffix("-instructions"))
         return dict(status="ok", message=f"Put the lines back in {h.name}.")
 
     def guides_all_back(self):

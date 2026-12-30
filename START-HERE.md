@@ -18,7 +18,8 @@ The app is about 24,000 lines of Python. These are the parts that matter most if
 | What leaves my computer? | `record_sync.py`, `notes_sync.py` and `sync_frontend.py` (Sync), `remote_privacy.py` (is the repository private?), `github_setup.py`, `github_signin.py` and `fetch_copy.py` (GitHub), `updates.py` (update check and feedback form), `connections.py` (connection test), `semantic.py` (search download) |
 | What does it change outside my AIKB folder? | `harnesses.py` (assistants' settings), `always_line.py` (one line in an instruction file), `old_guides.py` (old 1.x instructions) |
 | Can an upgrade lose my notes? | `upgrade.py`, `convert.py`, and `tests/test_upgrade.py`, which stops the upgrade at each step |
-| What does the update check send? | `updates.py`, about 130 lines. AIKB doesn't install updates by itself |
+| What does the update check send? | `updates.py` |
+| How does it check and install an update? | `update_install.py` and `update_sign.py`. It only starts when you click Update now |
 | Does it record what my assistants do? | `session_history.py`. Off until you turn it on. Then it keeps full copies of Claude Code and Codex sessions on your computer, compressed but not encrypted, with any passwords and tool output in them |
 | Is there a server? | Only for search by meaning: `semantic.py` starts a small one that only your own computer can reach, and it stops after ten idle minutes |
 

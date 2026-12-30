@@ -9,7 +9,7 @@ import os
 import tempfile
 from types import SimpleNamespace
 
-from aikb_app import always_line, archive, platform_dirs
+from aikb_app import always_line, archive, platform_dirs, restart_hint
 from aikb_app.harnesses import Refused, _action, _known, _look
 
 BEGIN = "<!-- AIKB: your own words. Change them in the AIKB window, under Assistants. -->"
@@ -82,7 +82,7 @@ def _wanted(readers, data):
     return "\n\n".join(filter(None, [data.get("", ""), *(data.get(h.id, "") for h in sorted(readers, key=lambda h: h.id))]))
 
 
-def put(h, computer, workspace, data, gone=False):
+def put(h, computer, workspace, data, gone=False, *, hint=False):
     """Make the app's file say what the person wants. Returns whether it changed."""
     place = _place(h)
     readers = _readers(h, computer)[1 if gone else 0:]
@@ -107,16 +107,20 @@ def put(h, computer, workspace, data, gone=False):
             before = ""
         new = before + after
     computer.save(place, raw, new.encode("utf-8"))
+    if hint:
+        for reader in readers:
+            if _look(reader, computer, computer.command(reader.id))[0] == "connected":
+                restart_hint.changed(computer, reader.id)
     return True
 
 
-def after_connect(harness_id, computer, workspace):
+def after_connect(harness_id, computer, workspace, *, quiet=False):
     """What to add to the message."""
     h = _known(harness_id)
     try:
         data = words()
         if _place(h) and _wanted([h], data) and put(h, computer, workspace, data):
-            return " Your own words are in its instructions too."
+            return "" if quiet else " Your own words are in its instructions too."
     except Refused as no:
         return f" Your own words are not in its instructions: {no}"
     except (OSError, ValueError):
@@ -200,7 +204,7 @@ class OwnWordsOwner:
                 failed.append(h.name)
                 continue
             try:
-                put(h, computer, getattr(self, "workspace_dir", None), data)
+                put(h, computer, getattr(self, "workspace_dir", None), data, hint=True)
                 done += 1
             except (Refused, OSError, ValueError) as no:
                 failed.append(h.name + (f" ({no})" if isinstance(no, Refused) else ""))

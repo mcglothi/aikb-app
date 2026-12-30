@@ -120,6 +120,23 @@ class Files(Base):
         self.assertIn("old", path.read_text())
         self.assertEqual(self.connect("claude-desktop")["status"], "ok")
 
+    def test_json_indent_ignores_unicode_line_separators_inside_strings(self):
+        for separator in ("\u2028", "\u0085"):
+            with self.subTest(separator=repr(separator)):
+                theme = f"dark{separator}\u00a0theme"
+                path = self.write("claude-desktop", '{"theme": "' + theme + '",\n  "mcpServers": {}\n}\n')
+                self.assertEqual(self.connect("claude-desktop")["status"], "ok")
+                self.assertEqual(json.loads(path.read_bytes())["theme"], theme)
+                self.assertIn(b'\n  "theme"', path.read_bytes())
+
+    def test_json_round_trip_must_match_before_saving(self):
+        path = self.write("claude-desktop", "{}")
+        for invalid in ("{", '{"different": true}'):
+            with self.subTest(invalid=invalid), patch.object(hs.json, "dumps", return_value=invalid):
+                with self.assertRaises(hs.Refused):
+                    hs._save_json(hs.BY_ID["claude-desktop"], self.owner.computer, b"{}", {"intended": True})
+                self.assertEqual(path.read_bytes(), b"{}")
+
     def test_line_ends_and_an_empty_file(self):
         path = self.write("claude-desktop", "")
         path.write_bytes(b'{\r\n\t"a": [\r\n\t\t1\r\n\t]\r\n}\r\n')
