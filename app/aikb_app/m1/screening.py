@@ -318,15 +318,19 @@ def validate_memory_v1_stream(raw_bytes: bytes) -> WireValidationResult:
             code = msg if msg in ("duplicate_key", "nonfinite_number") else "invalid_json"
             errors.append(WireError(idx, code))
             continue
+        except RecursionError:
+            errors.append(WireError(idx, "invalid_json"))
+            continue
 
-        # Guard against nested NaN/Infinity just in case
+        # Guard against nested NaN/Infinity just in case. Not recursive: json.loads accepts deeper text than Python can recurse
         def _has_bad_float(x: Any) -> bool:
-            if isinstance(x, float):
-                return not math.isfinite(x)
-            if isinstance(x, dict):
-                return any(_has_bad_float(v) for v in x.values())
-            if isinstance(x, list):
-                return any(_has_bad_float(v) for v in x)
+            todo = [x]
+            while todo:
+                x = todo.pop()
+                if isinstance(x, float) and not math.isfinite(x):
+                    return True
+                if isinstance(x, (dict, list)):
+                    todo.extend(x.values() if isinstance(x, dict) else x)
             return False
 
         if _has_bad_float(obj):

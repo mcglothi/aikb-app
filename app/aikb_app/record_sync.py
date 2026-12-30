@@ -16,7 +16,6 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
-import unicodedata
 import uuid
 
 from aikb_app import archive, device_grants, filelock, meld, memory_store, messages, note_dates, note_memories, platform_dirs, scope_names
@@ -365,9 +364,7 @@ def commit_exactly(repo, entries, message):
 LINK, SUBMODULE = b"120000", b"160000"
 
 
-def _key(path):
-    """Equal for names that a Mac or Windows may take for the same file."""
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
+_key = device_grants.same_name
 
 
 class _Swap:
@@ -817,10 +814,10 @@ def _check_remote(repo, store, theirs):
     _check_log_names(repo, theirs)
     names = repo.out("ls-tree", "-r", "-z", "--name-only", theirs).split(b"\0")
     for path in map(os.fsdecode, names):  # Mac and Windows do not tell .AIKB from .aikb
-        if path.lower() == device_grants.GRANTS:
+        if device_grants.is_grants(path):
             raise Stop("device_grants_in_git")
         top = path.partition("/")[0]
-        if top != top.lower() and top.lower() in (".aikb", ledger.DIR):
+        if top not in (".aikb", ledger.DIR) and _key(top) in (".aikb", ledger.DIR):
             raise Stop("remote_not_ready")
     if _format(repo.file(theirs, MARKER)) != 3:
         raise Stop("remote_not_ready")

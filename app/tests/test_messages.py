@@ -132,6 +132,10 @@ class MessagesUnitTests(unittest.TestCase):
         self._state_tmp.cleanup()
         self._tmp.cleanup()
 
+    def test_a_line_nested_far_too_deep_is_no_message(self):
+        good = b'{"id": "m1", "summary": "hello"}'
+        self.assertEqual([messages._parse_json_line(x) for x in messages._lines(b"[" * 200_000 + b"\n" + good)], [None, json.loads(good)])
+
     def test_missing_folder_never_breaks(self):
         self.assertEqual(self.owner.messages_summary(), {"status": "ok", "available": False, "owner_unread": 0})
         ov = self.owner.messages_overview()

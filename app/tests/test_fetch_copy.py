@@ -94,8 +94,8 @@ class Copies(test_github_setup.Setup):
         self.assertEqual([p.name for p in self.home.iterdir()], ["waiting"])
 
     def test_a_repository_cannot_give_an_assistant_access(self):
-        for i, path in enumerate((".aikb/grants.json", ".aikb/GRANTS.JSON", ".AIKB/x.json", "_Records/x")):
-            with self.subTest(path=path):
+        for i, path in enumerate((".aikb/grants.json", ".aikb/GRANTS.JSON", ".AIKB/x.json", "_Records/x", ".aikb/grant\u017f.json", ".aikb/GRANTS~1.JSO")):
+            with self.subTest(path=ascii(path)):
                 self.repository(f"bad{i}", path)
                 work = self.base / f"fill-bad{i}"
                 (work / "_index.md").write_text("x")
@@ -104,6 +104,9 @@ class Copies(test_github_setup.Setup):
                 git(work, "commit", "-qm", "x")
                 git(work, "push", "-q", "origin", "HEAD:main")
                 self.assertEqual(fc.get(f"https://github.com/me/bad{i}.git", self.home / "n")["status"], "unsafe")
+        self.assertEqual(list(self.home.iterdir()), [])
+        with patch.object(fc.device_grants, "is_grants", lambda path: False):  # a spelling nobody thought of: what is on the disk counts
+            self.assertEqual(fc.get("https://github.com/me/bad0.git", self.home / "n")["status"], "unsafe")
         self.assertEqual(list(self.home.iterdir()), [])
         self.uploaded()
         fc.get("https://github.com/me/kb.git", self.home / "good")

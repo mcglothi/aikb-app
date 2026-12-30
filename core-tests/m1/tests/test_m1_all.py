@@ -177,6 +177,14 @@ class TestM1InputAndScreening(unittest.TestCase):
         q_after_undo = self.svc.preview_typed("Prefer imperial cups always", domain="personal")
         self.assertEqual(q_after_undo["items"][0]["reconcile_status"], "new")
 
+    def test_a_bad_line_in_a_synced_history_file_is_reported(self) -> None:
+        folder = self.svc.history_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, line in (("a.md", "  - boom"), ("b.md", "  - action: accepted\n    boom")):
+            (folder / name).write_text(f"---\nformat: aikb.history/1\nid: x\nrecorded_at: 2026-01-01\ndecisions:\n{line}\n---\n", encoding="utf-8")
+        bad = [m["file"] for m in self.svc.replay_history()["malformed_receipts"]]
+        self.assertEqual([f"_history/imports/decisions/{name}.md" in bad for name in "ab"], [True, True])
+
     def test_wire_validation_rejects_malformed_and_crlf_matches_lf_identities(self) -> None:
         raw_lf = FIXTURES.read_bytes()
         raw_crlf = raw_lf.replace(b"\n", b"\r\n")
@@ -196,6 +204,10 @@ class TestM1InputAndScreening(unittest.TestCase):
 
         # Reject BOM, duplicate key, unknown field, reversed dates, unsafe locator, oversized line
         self.assertFalse(validate_memory_v1_stream(b"\xef\xbb\xbf" + raw_lf).ok)
+        for depth in (400, 900, 5_000, 12_000, 60_000):  # nested far too deep: an error, never a crash
+            for deep in (b"[" * depth, b"[" * depth + b"]" * depth, b'{"a":' * depth, b'{"a":' * depth + b"1" + b"}" * depth):
+                self.assertFalse(validate_memory_v1_stream(deep + b"\n").ok)
+        self.assertEqual(validate_memory_v1_stream(b'{"a":[1,{"b":1e999}]}\n').errors[0].code, "nonfinite_number")
         self.assertFalse(validate_memory_v1_stream(b'{"format":"aikb.memory/1","format":"aikb.memory/1"}\n').ok)
         bad_rec = json.loads(raw_lf.splitlines()[0])
         bad_rec["extra"] = 1

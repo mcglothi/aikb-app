@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -235,7 +236,33 @@ class EntryPoints(unittest.TestCase):
 
     def test_version(self):
         r = self.run_main("--version")
-        self.assertEqual(json.loads(r.stdout)["version"], "2.0.0-rc.6")
+        self.assertEqual(json.loads(r.stdout)["version"], "2.0.0-rc.7")
+
+    @unittest.skipUnless(os.name == "nt", "only Windows looks in the current folder first")
+    def test_a_program_in_the_project_folder_is_never_started(self):
+        """An assistant starts AIKB inside the project it works on, and that may be a stranger's."""
+        with tempfile.TemporaryDirectory() as td:
+            for name in ("git.exe", "gh.exe", "aikb-planted.exe"):
+                shutil.copy(Path(os.environ["SystemRoot"]) / "System32/whoami.exe", Path(td) / name)
+            code = ("import shutil, subprocess, aikb_app\nfrom aikb_app import filelock\n"
+                    "print(filelock.git_executable()); print(shutil.which('gh'))\n"
+                    "try: subprocess.run(['aikb-planted'])\nexcept FileNotFoundError: print('not started')")
+            r = subprocess.run([sys.executable, "-P", "-c", code], cwd=td, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(APP)}, timeout=60)
+            git, gh, planted = r.stdout.splitlines()
+            for found in (git, gh):
+                self.assertTrue(found == "None" or Path(found).is_absolute() and Path(td).resolve() not in Path(found).resolve().parents, found)
+            self.assertEqual(planted, "not started")
+
+    def test_a_git_found_through_the_current_folder_is_not_used(self):
+        with mock.patch("shutil.which", return_value=os.path.join(".", "git.exe")):
+            self.assertNotEqual(filelock.git_executable(), os.path.join(".", "git.exe"))
+
+    def test_a_module_in_the_project_folder_is_never_loaded(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "json.py").write_text("open('ran', 'w')\n")
+            started = subprocess.run(pd.mcp_command("codex")[:-3] + ["--version"], cwd=td, capture_output=True, env={**os.environ, "PYTHONPATH": str(APP)}, timeout=60)
+            self.assertEqual(started.returncode, 0, started.stderr)
+            self.assertFalse((Path(td) / "ran").exists())
 
     def test_mcp_without_workspace_explains(self):
         with tempfile.TemporaryDirectory() as td:

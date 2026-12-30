@@ -4,7 +4,7 @@
 
 Please don't put a security problem in a public issue. On this repository's **Security** tab, choose **Report a vulnerability**. The report stays private between you and the people who run this repository.
 
-AIKB is a beta made by one person, so I can't promise a response time. Only the newest release gets fixes.
+I'll make every effort to reply quickly. AIKB is in beta, and only the newest release gets fixes.
 
 ## What AIKB does not protect against
 

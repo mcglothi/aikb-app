@@ -218,9 +218,9 @@ def _names(repo, commit):
     """Names in the repository that 2.0 needs for itself, or that Mac and Windows would confuse with its own."""
     paths = list(repo.entries("ls-tree", "-r", "-z", commit))
     tops = {p.partition("/")[0] for p in paths}
-    for status, found in (("records_folder", {t for t in tops if t.lower() == ledger.DIR}),
-                          ("folder_case", {t for t in tops if t.lower() == ".aikb" != t}),
-                          ("device_grants_in_git", {p for p in paths if p.lower() == device_grants.GRANTS})):
+    for status, found in (("records_folder", {t for t in tops if device_grants.same_name(t) == ledger.DIR}),
+                          ("folder_case", {t for t in tops if device_grants.same_name(t) == ".aikb" != t}),
+                          ("device_grants_in_git", {p for p in paths if device_grants.is_grants(p)})):
         if found:
             raise Stop(status, files=sorted(found))
 
@@ -439,7 +439,7 @@ def _finish(root, repo, data, step):
 def _clear_records(root, repo):
     """2.0 looks for this folder. What is left of it, such as a damaged file, goes to the backups. The person's own files stay."""
     folder = root / ledger.DIR
-    if not folder.is_dir():
+    if ledger.is_link(folder) or not folder.is_dir():  # nothing outside the AIKB is moved
         return
     mine = set(repo.paths("ls-files", "-z", "--", ledger.DIR))
     left = [p for p in folder.rglob("*") if p.is_file() and p.relative_to(root).as_posix() not in mine]

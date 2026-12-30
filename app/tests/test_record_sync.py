@@ -390,7 +390,10 @@ class RecordSync(unittest.TestCase):
         blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.a, input="{}", capture_output=True, text=True, check=True).stdout.strip()
         start = git(self.a, "rev-parse", "HEAD").strip()
         for path, status in ((".aikb/grants.json", "device_grants_in_git"), (".AIKB/Grants.json", "device_grants_in_git"),
-                             (".Aikb/x", "remote_not_ready"), ("_Records/x", "remote_not_ready")):
+                             (".Aikb/x", "remote_not_ready"), ("_Records/x", "remote_not_ready"),
+                             (".aikb/grant\u017f.json", "device_grants_in_git"), (".aikb/GRANTS~1.JSO", "device_grants_in_git"),
+                             ("AIKB~1/grants.json", "device_grants_in_git"), (".aikb/gra\u200cnts.json", "device_grants_in_git"),
+                             ("_record\u017f/x", "remote_not_ready")):
             with self.subTest(path=path):
                 index = {**os.environ, "GIT_INDEX_FILE": str(self.base / "index")}
                 run = lambda *args: subprocess.run(["git", *args], cwd=self.a, env=index, capture_output=True, text=True, check=True).stdout.strip()

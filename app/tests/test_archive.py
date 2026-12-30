@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,17 @@ class ArchiveTests(unittest.TestCase):
         )
 
     # ---------------- Round trip, user cases, exclusions, left_out ----------------
+
+    @unittest.skipIf(os.name == "nt", "Windows can't make such names")
+    def test_a_name_another_system_could_mistake_does_not_stop_the_backup(self):
+        self._write_note("work/a.md", b"a")
+        self._write_note("GIT~1/b.md", b"b")
+        self._write_note(".aikb./c.md", b"c")
+        dest = self.root / "odd.zip"
+        created = archive.create(self.ws, dest)
+        self.assertEqual({(x["path"], x["reason"]) for x in created["left_out"]}, {("GIT~1", "own_name"), (".aikb.", "own_name")})
+        archive.restore(dest, self.root / "odd")
+        self.assertTrue((self.root / "odd/work/a.md").exists())
 
     def test_round_trip_user_cases_unicode_and_exclusions(self):
         repeated_2mb = ("Repeated note line for backup test.\n" * 60_000).encode("utf-8")
@@ -553,6 +565,39 @@ class ArchiveTests(unittest.TestCase):
             zf.writestr("files/.aikb/grants.json", b'{"assistants":{}}')
         self._assert_hostile_rejected(p, "forbidden_file")
 
+        # The same under spellings that some disks take for the real names
+        for i, name in enumerate((".aikb/grant\u017f.json", "_record\u017f/x.md", ".aikb./grants.json", ".aikb /grants.json", "AIKB~1/grants.json",
+                                  ".a\u200cikb/grants.json", ".git./config", "GIT~1/config", ".Git/config", "_records./x.md")):
+            p = self.root / f"hostile-spelling-{i}.zip"
+            shutil.copy2(base, p)
+            with zipfile.ZipFile(p, "a") as zf:
+                zf.writestr("files/" + name, b"{}")
+            self._assert_hostile_rejected(p, "forbidden_file")
+
+        with patch.object(archive, "ALL_RECORDS", 10):
+            self._assert_hostile_rejected(base, "zip_bomb")
+
+        # A listed note that the check misses still can't land on AIKB's own files
+        p = self.root / "hostile-listed.zip"
+        def list_it(info, data):
+            if info.filename == "archive-manifest.json":
+                man = json.loads(data)
+                man["notes"][".aikb/grants.json"] = {"sha256": hashlib.sha256(b"{}").hexdigest(), "size": 2}
+                return info.filename, (json.dumps(man, sort_keys=True, indent=2) + "\n").encode()
+            return info.filename, data
+        _rewrite_zip(base, p, list_it)
+        with zipfile.ZipFile(p, "a") as zf:
+            zf.writestr("files/.aikb/grants.json", b"{}")
+        self._assert_hostile_rejected(p, "forbidden_file")
+        with patch.object(archive.device_grants, "is_private", lambda path: False), self.assertRaisesRegex(archive.ArchiveError, "own files"):
+            archive.restore(p, self.root / "out-listed", accept_damage=True)
+        self.assertFalse((self.root / "out-listed").exists())
+
+        # Files that would be held in memory
+        for entry, limit in (("archive-manifest.json", "LARGEST_MANIFEST"), ("files/.aikb/workspace.json", "LARGEST_RECORD")):
+            with patch.object(archive, limit, 10):
+                self._assert_hostile_rejected(base, "zip_bomb")
+
         # Forged file_size header smaller than actual stream
         p_lie = self.root / "hostile-lie.zip"
         real_size = 16_384
@@ -567,6 +612,18 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse(archive.inspect(p_lie)["ok"])
         with self.assertRaises(archive.ArchiveError):
             archive.restore(p_lie, self.root / "out-lie", accept_damage=True)
+
+        # Text nested far too deep is damage, not a crash
+        deep = b"[" * 200_000
+        p = self.root / "hostile-deep.zip"
+        _rewrite_zip(base, p, lambda info, data: (info, deep if info.filename == "archive-manifest.json" else data))
+        self._assert_hostile_rejected(p, "invalid_manifest")
+        p = self.root / "hostile-deep-marker.zip"
+        manifest = json.loads(zipfile.ZipFile(base).read("archive-manifest.json"))
+        manifest["workspace_marker_sha256"] = hashlib.sha256(deep).hexdigest()
+        swapped = {"files/.aikb/workspace.json": deep, "archive-manifest.json": json.dumps(manifest).encode()}
+        _rewrite_zip(base, p, lambda info, data: (info, swapped.get(info.filename, data)))
+        self._assert_hostile_rejected(p, "invalid_workspace_marker")
 
         # Not a zip file
         p = self.root / "hostile-notzip.zip"

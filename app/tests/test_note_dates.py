@@ -267,6 +267,7 @@ class NoteDates(unittest.TestCase):
         for bad in (b"<<<<<<< HEAD\n", b"[1,2]\n", b"\xff\xfe\n", b'["a","b","2026-13-99T00:00:00Z","changed"]\n', b'["a","b","2026-01-01T00:00:00Z","x"]\n', b'["a","b","0001-01-01T00:00:00Z","changed"]\n', b'{"a":1}\n', b"[[],{},1,2]\n"):
             self.assertEqual(note_dates.read(bad + good + bad), note_dates.read(good), bad)
         self.assertEqual(note_dates.read(good[:-5]), {})
+        self.assertEqual(note_dates.read(b"[" * 200_000 + b"\n" + good), note_dates.read(good))  # nested far too deep
 
     def test_joining_keeps_the_earlier_day_the_same_way_round(self):
         self.write("work/new.md", "# Teapot\n")

@@ -45,7 +45,7 @@ class Restart(test_harnesses.Base):
     def server(self, assistant, *args):
         server = subprocess.Popen([*platform_dirs.mcp_command(assistant), *args],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  cwd=test_harnesses.APP, text=True)
+                                  env={**os.environ, "PYTHONPATH": str(test_harnesses.APP)}, text=True)
         self.addCleanup(server.__exit__, None, None, None)
         self.addCleanup(server.kill)
         return server

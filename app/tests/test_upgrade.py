@@ -410,6 +410,19 @@ class Upgrade(unittest.TestCase):
     def test_crash_at_every_step_going_back(self):
         self.crash_everywhere(back=True)
 
+    @unittest.skipIf(os.name == "nt", "links need a permission on Windows")
+    def test_a_linked_folder_is_left_alone(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base)
+        away = base / "away"
+        away.mkdir()
+        (away / "mine.txt").write_text("mine")
+        folder = base / "linked"
+        folder.mkdir()
+        (folder / ledger.DIR).symlink_to(away, target_is_directory=True)
+        upgrade._clear_records(folder, None)
+        self.assertEqual((away / "mine.txt").read_text(), "mine")
+
     def test_progress_survives_going_back_and_upgrading_again(self):
         ignore = self.a / ".gitignore"
         ignore.write_text("_runtime/events/*.ndjson\n", encoding="utf-8")

@@ -279,6 +279,9 @@ class Screen(test_upgrade_window.Browser, test_export_all.Base):
         self.until("Boolean(document.getElementById('msg-body'))")
         self.assertIn("Ask which date is right.\n\nOpen: Two dates disagree.", self.cdp.eval("document.getElementById('msg-body').value"))
         self.assertEqual(self.cdp.eval("document.getElementById('msg-subject').value"), "Next step: Checked the <b>import</b> dates")
+        self.assertEqual(self.cdp.eval("document.getElementById('msg-to').value"), "")  # nobody is chosen for the person
+        self.cdp.eval("[...document.querySelectorAll('button.go')].find(b => b.textContent.startsWith('Send')).click()")
+        self.until("document.getElementById('toast').innerText.includes('Choose who to message')")
         self.picture("meld-hand-over")
         self.cdp.eval("[...document.querySelectorAll('#menu button.mi')].find(b => b.textContent.includes('Mind Meld')).click()")
         self.until("document.querySelectorAll('.meld-card').length === 2")

@@ -17,7 +17,7 @@ def _git(root: Path, *args: str, input_text: str | None = None) -> subprocess.Co
     executable = filelock.git_executable()
     if not executable:
         raise RuntimeError("Git is unavailable")
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"}
+    env = {**{k: v for k, v in os.environ.items() if k not in device_grants._ELSEWHERE}, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"}
     return subprocess.run([executable, *args], cwd=root, capture_output=True,
                           text=True, input=input_text, env=env, timeout=30)
 

@@ -301,7 +301,7 @@ class AikbM1McpAdapter:
             if isinstance(top_k, bool) or not isinstance(top_k, int):
                 raise ValueError("top_k must be an integer.")
             top_k_clamped = min(max(1, top_k), 10)
-            if not memory_store.is_format3(self.workspace_dir) and dom is not None and dom not in self.service.available_domains():
+            if not memory_store.is_format3(self.workspace_dir) and dom is not None and self.guard.check_read(domain=dom, project=proj)[0] and dom not in self.service.available_domains():
                 raise ValueError("Unknown workspace scope. Check the approved scopes in AIKB.")
         except ValueError as exc:
             return f"Refused: {exc}", True
@@ -888,7 +888,7 @@ class StdioMcpServer:
 
             try:
                 msg = json.loads(payload_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                 self._write_response(
                     stdout,
                     {

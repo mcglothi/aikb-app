@@ -111,6 +111,8 @@ def git_executable() -> str | None:
     import subprocess
     import sys
     path = shutil.which("git")
+    if path and not os.path.isabs(path):  # the PATH names the current folder, which may be a stranger's project
+        path = None
     if sys.platform == "win32" and not path:
         for env in ("ProgramFiles", "ProgramW6432", "LOCALAPPDATA"):
             directory = os.environ.get(env)

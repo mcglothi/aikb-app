@@ -3292,7 +3292,7 @@
               on: async () => {
                 const text = (item.text || "").trim();
                 if ((text || item.topic) && !await mayKeep(text || item.topic, text ? item.topic : "")) return;
-                const res = await recordApi().record_retry(item.id, true);
+                const res = await recordApi().record_retry(item.id, Boolean(text || item.topic));
                 showToast(res.status === "ok" ? "Save finished." : (res.message || "Retry failed."), res.status === "ok" ? "ok" : "err");
                 await refreshOverview(false);
               },
@@ -5382,12 +5382,12 @@
           el("p", { cls: "muted", text: "AIKB looks inside first. It uses the repository only if it is private and is empty or already holds this AIKB." }),
           el("div", { cls: "btn-row" }, button("Connect", async () => {
             say("Checking the repository…");
-            const login = logins && logins.value || null;
-            let res = await recordApi().remote_connect(url.value, login, null);
+            const login = logins && logins.value || null, target = url.value;  // what was asked about is what is connected
+            let res = await recordApi().remote_connect(target, login, null);
             if (res.organization) {
               if (!await recordConfirm("Everyone at " + res.organization + " may be able to read this", res.message + " Nothing was uploaded.", "Our team shares this AIKB"))
                 return say("Not connected. Nothing was uploaded.");
-              res = await recordApi().remote_connect(url.value, login, res.organization);
+              res = await recordApi().remote_connect(target, login, res.organization);
             }
             await connected(res);
           }))));
@@ -5585,7 +5585,7 @@
           on: async () => {
             if (syncing || notesAsk.childElementCount) return;
             setSyncing(true);
-            const upload = syncPush.checked;
+            const upload = syncPush.checked, remote = remoteName.value;
             try {
             if (upload) {
               const changed = await recordApi().notes_look().catch(() => ({}));
@@ -5593,16 +5593,16 @@
             }
             syncOutput = "Syncing…";
             showOutput();
-              let res = await recordApi().sync_committed(remoteName.value, upload, false);
+              let res = await recordApi().sync_committed(remote, upload, false);
               if (res.organization && await recordConfirm(
                 "Everyone at " + res.organization + " may be able to read this",
                 res.message + " Nothing was uploaded.", "Our team shares this AIKB")) {
-                const kept = await recordApi().share_with_organization(res.organization, remoteName.value);
-                res = kept.status === "ok" ? await recordApi().sync_committed(remoteName.value, upload, false) : kept;
+                const kept = await recordApi().share_with_organization(res.organization, remote);
+                res = kept.status === "ok" ? await recordApi().sync_committed(remote, upload, false) : kept;
               }
               if (res.status === "notes_conflict" && await recordConfirm("The same note was changed on two computers",
                 res.files.join("\n") + "\n\nAIKB can keep both. Yours stays as it is, and the other version is saved beside it, so you can compare them and delete one.", "Keep both"))
-                res = await recordApi().sync_committed(remoteName.value, upload, false, true);
+                res = await recordApi().sync_committed(remote, upload, false, true);
               syncOutput = recordSyncText(res);
               lastSyncSummary = res.status === "ok"
                 ? (res.message || "Succeeded.")
@@ -6008,14 +6008,14 @@
       ),
       el("div", { cls: "card" },
         el("h2", { text: "Report about your setup" }),
-        el("p", { cls: "muted", text: "AIKB can write a small file with its version, your system and what it checked. It holds none of your memories, notes or sign-ins. Nothing is sent: you decide who gets it. You can paste it into the form above." }),
+        el("p", { cls: "muted", text: "AIKB can write a small file with its version, your system and what it checked. It holds none of your memories, notes or sign-ins. It does list your assistants and the scopes they may see. Nothing is sent: you decide who gets it. You can attach the file to the form above." }),
         el("div", { cls: "btn-row" },
           el("button", { cls: "btn go", type: "button", on: async () => {
             const res = await recordApi().export_support_bundle();
             const fine = res.status === "ok" && (res.verified || {}).safe_to_share;
-            supportOutput = JSON.stringify(res, null, 2);
+            supportOutput = JSON.stringify(Object.assign({}, res, res.archive_path ? { archive_path: res.archive_path.split(/[\\/]/).pop() } : {}), null, 2);  // the folder names the person
             supOut.textContent = supportOutput;
-            showToast(fine ? "Report made. AIKB checked that it holds nothing private." : "AIKB could not make a report that is safe to share.", fine ? "ok" : "err");
+            showToast(fine ? "Report made. It holds no memories, notes or sign-ins." : "AIKB could not make a report that is safe to share.", fine ? "ok" : "err");
             supportReady = fine;
             showReport.hidden = !fine;
           } }, "Make a report"),
@@ -6254,6 +6254,8 @@
   function drawComposeMessage() {
     const agentBoxes = (msgMeta.boxes || []).filter(b => b.kind === "inbox" && b.key !== "owner");
     const toSel = el("select", { id: "msg-to", cls: "field-select", "aria-label": "To" });
+    const open = msgDraft && !msgDraft.to && !msgDraft.other;  // handed over from a report: nobody is chosen yet
+    if (open) toSel.add(new Option("Choose who gets it", ""));
     for (const b of agentBoxes) {
       toSel.add(new Option(b.label, b.label));
     }
@@ -6263,7 +6265,7 @@
     const currentBoxObj = (msgMeta.boxes || []).find(b => b.key === msgBox);
     const known = name => [...toSel.options].some(o => o.value === name);
     const startTo = msgDraft ? msgDraft.to : currentBoxObj && currentBoxObj.label;
-    toSel.value = known(startTo) ? startTo : startTo && msgDraft ? "__other__" : agentBoxes.length ? agentBoxes[0].label : "broadcast";
+    toSel.value = open ? "" : known(startTo) ? startTo : startTo && msgDraft ? "__other__" : agentBoxes.length ? agentBoxes[0].label : "broadcast";
 
     const toOther = el("input", {
       id: "msg-to-other",

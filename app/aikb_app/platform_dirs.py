@@ -210,7 +210,7 @@ def mcp_command(assistant: str) -> list[str]:
             if sibling.exists():
                 return [str(sibling), "mcp", "--assistant", assistant]
         return [str(exe), "mcp", "--assistant", assistant]
-    return [sys.executable, "-m", "aikb_app.main", "mcp", "--assistant", assistant]
+    return [sys.executable, "-P", "-m", "aikb_app.main", "mcp", "--assistant", assistant]
 
 
 def full_speed() -> bool:

@@ -79,7 +79,7 @@ def _encode_1x_json(payload: dict) -> bytes:
 def _parse_json_line(line: bytes) -> dict | None:
     try:
         return obj if isinstance(obj := json.loads(line.strip().decode("utf-8")), dict) else None
-    except ValueError:
+    except (ValueError, RecursionError):  # nested far too deep: no message of ours
         return None
 
 def _lines(data: bytes) -> list[bytes]:

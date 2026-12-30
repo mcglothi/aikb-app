@@ -1,4 +1,4 @@
-# Build AIKB 2.0.0-rc.6 for Windows x64. 
+# Build AIKB 2.0.0-rc.7 for Windows x64. 
 # Usage, from the top folder of this repository on Windows:
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1 -Python <path to python.exe with pyinstaller + pywebview> [-Iscc <path to ISCC.exe>]
 param(
@@ -34,12 +34,12 @@ try {
   if (-not (Test-Path "dist\AIKB\git\cmd\git.exe")) { throw "the bundled Git is incomplete" }
   & "dist\AIKB\git\cmd\git.exe" credential-manager --version; if ($LASTEXITCODE) { throw "the bundled sign-in tool does not start" }
   $v = & "dist\AIKB\aikb-cli.exe" --version
-  if ($LASTEXITCODE -ne 0 -or ($v | ConvertFrom-Json).version -ne "2.0.0-rc.6") { throw "packaged CLI version check failed" }
+  if ($LASTEXITCODE -ne 0 -or ($v | ConvertFrom-Json).version -ne "2.0.0-rc.7") { throw "packaged CLI version check failed" }
   Write-Host "version: $v"
   if (-not (Test-Path $Iscc)) { $Iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-  $CompilerArgs = @("/DAppVersion=2.0.0-rc.6", "/DSourceDir=$PSScriptRoot\dist\AIKB", "/O$PSScriptRoot\out")
+  $CompilerArgs = @("/DAppVersion=2.0.0-rc.7", "/DSourceDir=$PSScriptRoot\dist\AIKB", "/O$PSScriptRoot\out")
   if ($SetupX64) { $CompilerArgs += "/DAIKB_SETUP_X64=1" }
   & $Iscc @CompilerArgs AIKB.iss; if ($LASTEXITCODE) { throw "iscc failed" }
-  Get-FileHash "out\AIKB-Setup-2.0.0-rc.6.exe" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  AIKB-Setup-2.0.0-rc.6.exe" } | Set-Content "out\AIKB-Setup-2.0.0-rc.6.exe.sha256"
-  Write-Host "built out\AIKB-Setup-2.0.0-rc.6.exe"
+  Get-FileHash "out\AIKB-Setup-2.0.0-rc.7.exe" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  AIKB-Setup-2.0.0-rc.7.exe" } | Set-Content "out\AIKB-Setup-2.0.0-rc.7.exe.sha256"
+  Write-Host "built out\AIKB-Setup-2.0.0-rc.7.exe"
 } finally { Pop-Location }

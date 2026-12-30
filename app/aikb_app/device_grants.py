@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 
 from aikb_app import filelock, legacy_markdown
@@ -21,12 +23,36 @@ _CLEAN: dict[Path, tuple] = {}  # folder: what the last clean answer rested on, 
 _ELSEWHERE = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_NAMESPACE", "GIT_LITERAL_PATHSPECS")
 
 
+def same_name(path: str) -> str:
+    """Equal for names that a Mac or Windows may take for the same file."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
+
+
+def loosest_name(path: str) -> str:
+    """As the least exact disk reads it: older Macs skip characters nobody sees, Windows skips dots and spaces at the end."""
+    path = same_name(path)
+    if not path.isascii():
+        path = "".join(c for c in path if unicodedata.category(c) != "Cf")
+    return "/".join(part.rstrip(". ") for part in path.split("/"))
+
+
+def is_private(path: str) -> bool:
+    """Whether a name could land in Git's folder, AIKB's own or the one with the memories, also by its short Windows name."""
+    return re.fullmatch(r"\.git|\.aikb|_records|(git|aikb|_recor|_[0-9a-f]{5}|gi[0-9a-f]{4}|ai[0-9a-f]{4}|_r[0-9a-f]{4})~\d+", loosest_name(path).split("/")[0]) is not None
+
+
+def is_grants(path: str) -> bool:
+    """Whether a name from a repository could land on this computer's access list, also under a spelling that only some disks take for it."""
+    parts = loosest_name(path).split("/")
+    return len(parts) > 1 and re.fullmatch(r"\.aikb|aikb~\d+", parts[0]) is not None and re.fullmatch(r"grants\.json|grants~\d+\.jso", parts[1]) is not None
+
+
 def _ask_git(git: str, root: Path) -> str | None:
     try:
-        tracked = subprocess.run([git, "ls-files", "--", ":(icase)" + GRANTS], cwd=root, capture_output=True, timeout=5)
+        tracked = subprocess.run([git, "ls-files", "-z"], cwd=root, capture_output=True, timeout=5)
         if tracked.returncode:
             return "Git could not verify that device grants are local."
-        if tracked.stdout.strip():
+        if any(is_grants(os.fsdecode(name)) for name in tracked.stdout.split(b"\0")):
             return "The device grants file is tracked by Git. Remove it from the index before granting access or syncing."
         ignored = subprocess.run([git, "check-ignore", "--no-index", "-q", "--", GRANTS], cwd=root, capture_output=True, timeout=5)
         if ignored.returncode != 0:

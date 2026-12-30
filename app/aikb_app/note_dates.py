@@ -180,7 +180,7 @@ def read(raw: bytes | None) -> dict[tuple[str, str], Date]:
     """What the file says. A line that is not whole, or that a merge outside AIKB left, is passed over."""
     found: dict[tuple[str, str], Date] = {}
     for line in (raw or b"").splitlines():
-        with suppress(ValueError, TypeError, KeyError, OverflowError):
+        with suppress(ValueError, TypeError, KeyError, OverflowError, RecursionError):
             path, text, day, words = json.loads(line)
             date = int(datetime.strptime(day, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()), {"changed": False, "changed before": True}[words]
             if isinstance(path, str) and isinstance(text, str) and date[0] >= EARLIEST:

@@ -21,7 +21,7 @@ The app is about 24,000 lines of Python. These are the parts that matter most if
 | What does the update check send? | `updates.py` |
 | How does it check and install an update? | `update_install.py` and `update_sign.py`. It only starts when you click Update now |
 | Does it record what my assistants do? | `session_history.py`. Off until you turn it on. Then it keeps full copies of Claude Code and Codex sessions on your computer, compressed but not encrypted, with any passwords and tool output in them |
-| Is there a server? | Only for search by meaning: `semantic.py` starts a small one that only your own computer can reach, and it stops after ten idle minutes |
+| Is there a server? | Only for search by meaning: `semantic.py` starts a small one that only your own computer can reach. It answers only programs that know its key, and AIKB sends it nothing until it has proven that it knows the key too. It stops after ten idle minutes |
 
 ## Good places to look for bugs
 

@@ -95,11 +95,15 @@ def _parse_receipt_frontmatter(text: str) -> dict[str, Any] | None:
             if current_dec is not None:
                 meta["decisions"].append(current_dec)
             current_dec = {}
-            k, v = line[4:].split(":", 1)
+            k, colon, v = line[4:].partition(":")
+            if not colon:
+                return None  # damaged: the caller reports the file
             current_dec[k.strip()] = _unquote_scalar(v.strip())
             continue
         if in_decisions and line.startswith("    ") and current_dec is not None:
-            k, v = line[4:].split(":", 1)
+            k, colon, v = line[4:].partition(":")
+            if not colon:
+                return None  # damaged: the caller reports the file
             current_dec[k.strip()] = _unquote_scalar(v.strip())
             continue
         in_decisions = False

@@ -4,12 +4,16 @@ A stand-in model records every text it is given, so these tests need numpy but n
 Set AIKB_TEST_MODELS to a folder with the real model to run RealModel as well.
 """
 import hashlib
+import http.client
 import io
+import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -565,12 +569,86 @@ class SharedModel(Base):
 
     def test_rejects_missing_or_wrong_token(self):
         srv = semantic.start_shared_server(model=self.fake, idle_seconds=30.0)
-        status_missing, _ = semantic._shared_request(srv.port, "", "GET", "/health")
-        status_wrong, _ = semantic._shared_request(srv.port, "wrong-token", "GET", "/health")
-        status_ok, _ = semantic._shared_request(srv.port, srv.token, "GET", "/health")
-        self.assertEqual(status_missing, 403)
-        self.assertEqual(status_wrong, 403)
-        self.assertEqual(status_ok, 200)
+        for headers in ({}, {"X-AIKB-Token": "wrong-token"}, {"X-AIKB-Token": "\u00e9"}):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+            conn.request("GET", "/health", headers=headers)
+            self.assertEqual(conn.getresponse().status, 403)
+            conn.close()
+        with self.assertRaises(ConnectionError):
+            semantic._shared_request(srv.port, "wrong-token", "GET", "/health")
+        self.assertEqual(semantic._shared_request(srv.port, srv.token, "GET", "/health")[0], 200)
+
+    def impostor(self, answer):
+        """Another program that got the port of a server that stopped. `answer(request) -> (bytes, whether to hang up)`."""
+        listener, got = socket.create_server(("127.0.0.1", 0)), []
+        listener.settimeout(10)
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.settimeout(2)
+                    try:
+                        while data := conn.recv(65536):
+                            got.append(data)
+                            reply, hang_up = answer(data)
+                            conn.sendall(reply)
+                            if hang_up:
+                                break
+                    except OSError:
+                        pass
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(listener.close)
+        return listener.getsockname()[1], got
+
+    @staticmethod
+    def http(body):
+        return b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+
+    def test_another_program_on_the_old_port_gets_neither_token_nor_text(self):
+        identity, token = semantic._identity(), "a1" * 32
+        health = self.http(json.dumps({"ok": True, "identity": identity}).encode())
+        port, got = self.impostor(lambda data: (health, False))
+        endpoint = {"port": port, "token": token, "identity": identity, "pid": 1}
+        self.assertFalse(semantic._probe_endpoint(endpoint, identity))
+        client = semantic.RemoteEmbedder(semantic.model_name(), self.model_folder, identity, endpoint)
+        for ask in (lambda: client.chunks("Private title", "Private words"), lambda: client.query("Private words")):
+            with self.assertRaises(Exception):
+                ask()
+        seen = b"".join(got)
+        self.assertTrue(seen)
+        self.assertNotIn(token.encode(), seen)
+        self.assertNotIn(b"Private", seen)
+
+    def test_passing_the_question_on_to_a_newer_server_does_not_help(self):
+        real = semantic.start_shared_server(model=self.fake, idle_seconds=30.0)
+
+        def relay(data):
+            with socket.create_connection(("127.0.0.1", real.port), timeout=5) as onward:
+                onward.sendall(data)
+                return onward.recv(65536), False
+        port, got = self.impostor(relay)
+        for token in ("b2" * 32, real.token):  # even with the same token, the port is another one
+            with self.assertRaises(ConnectionError):
+                semantic._shared_request(port, token, "POST", "/embed", b'{"text": "Private words"}')
+        self.assertNotIn(b"Private", b"".join(got))
+        self.assertNotIn(real.token.encode(), b"".join(got))
+
+    def test_a_lost_connection_is_not_opened_again(self):
+        token, port = "c3" * 32, []
+
+        def prove_then_leave(data):
+            nonce = re.search(rb"X-AIKB-Nonce: (\w+)", data)
+            return self.http(semantic._proof(token, port[0], nonce[1].decode()).encode() if nonce else b"{}"), True
+        number, got = self.impostor(prove_then_leave)
+        port.append(number)
+        with self.assertRaises((OSError, http.client.HTTPException)):
+            for _ in range(5):  # the first write into a closed connection may still seem to work
+                semantic._shared_request(number, token, "POST", "/embed", b'{"text": "Private words"}')
+        self.assertNotIn(b"Private", b"".join(got))
 
     def test_idle_timeout_stops_server_and_cleans_endpoint(self):
         srv = semantic.start_shared_server(model=self.fake, idle_seconds=0.25)

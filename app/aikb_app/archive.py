@@ -5,12 +5,13 @@ from contextlib import suppress
 import datetime as dt, errno, hashlib, json, os, shutil, stat, time, unicodedata, uuid, zipfile
 from pathlib import Path
 
-from aikb_app import filelock, memory_store, note_dates, platform_dirs
+from aikb_app import device_grants, filelock, memory_store, note_dates, platform_dirs
 from aikb_app.storage import ledger
-from aikb_app.storage.records import ID, NAME, Item, file_name, read
+from aikb_app.storage.records import ID, LIMIT, NAME, Item, file_name, read
 
 ARCHIVE_FORMAT, WORKSPACE_FORMAT_VERSION = "aikb.archive/1", 3
 MAX_ENTRIES, CHUNK_SIZE = 200_000, 256 * 1024
+LARGEST_MANIFEST, LARGEST_RECORD, ALL_RECORDS = 256 << 20, LIMIT * 2, 1 << 30  # these are held in memory; a record may have CRLF line endings
 _SKIP_FILES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 _RESERVED = frozenset({"con", "prn", "aux", "nul"} | {f"{p}{i}" for p in ("com", "lpt") for i in range(1, 10)})
 _WIN_BAD = frozenset('<>:"|?*\\')
@@ -172,6 +173,7 @@ def _scan_workspace(ws: Path) -> tuple[dict[str, Path], list[dict[str, str]], bo
                     with suppress(OSError):
                         if not ledger.is_link(_fs_path(m)) and stat.S_ISREG(os.lstat(_fs_path(m)).st_mode):
                             files[own] = m
+            elif not prefix and device_grants.is_private(name): left_out.append({"path": rel, "reason": "own_name"})
             elif stat.S_ISDIR(st.st_mode): walk(path, rel)
             elif not stat.S_ISREG(st.st_mode): left_out.append({"path": rel, "reason": "not_regular"})
             elif name.lower() not in _SKIP_FILES: files[rel] = path
@@ -330,16 +332,21 @@ def _verify_archive(archive_path: Path, *, max_bytes: int | None = None) -> dict
         for name in infos:
             if name in dir_prefixes:
                 fail("path_collision", f"file path collides with directory: {name}", name)
-            if name.startswith("files/") and (r := name[6:].lower()) and (r == ".git" or r.startswith((".git/", "_records/")) or (r.startswith(".aikb/") and r not in (".aikb/workspace.json", note_dates.FILE))):
+            if name.startswith("files/") and (r := name[6:]) and device_grants.is_private(r) and r not in (".aikb/workspace.json", note_dates.FILE):
                 fail("forbidden_file", f"forbidden path in files/: {name[6:]}", name[6:])
         if fatal:
             return res
         if max_bytes is not None and sum(i.file_size for i in infos.values()) > max_bytes:
             raise OSError(errno.ENOSPC, "Not enough free disk space to restore archive")
+        if sum(i.file_size for name, i in infos.items() if name.startswith("records/")) > ALL_RECORDS:
+            fail("zip_bomb", "the memories are too large together")
+            return res
         res["_infos"] = infos
         def read_checked(entry: str, *, keep: bool, code: str, path: str | None = None, is_fatal: bool = True):
             if entry not in infos:
                 fail(code, f"missing {entry}", path or entry, is_fatal=is_fatal); return None
+            if keep and infos[entry].file_size > (LARGEST_MANIFEST if entry.endswith("/manifest.json") or entry == "archive-manifest.json" else LARGEST_RECORD):
+                fail("zip_bomb", f"{entry} is too large", entry, is_fatal=True); return "bomb"  # it would be held in memory
             try:
                 sha, _, raw = _read_entry(zf, infos[entry], keep=keep); return sha, raw
             except ArchiveError as exc:
@@ -357,7 +364,7 @@ def _verify_archive(archive_path: Path, *, max_bytes: int | None = None) -> dict
                     or rec_pair[0] != manifest.get("records_manifest_sha256")
                     or rec_manifest["version"] != ledger.VERSION or rec_manifest["workspace"] != ws_id or not isinstance(rows, list)):
                 raise ValueError("manifest mismatch")
-        except (UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError, RecursionError) as exc:
             fail("invalid_manifest", f"manifest is invalid: {exc}", "archive-manifest.json"); return res
         res.update(workspace_id=ws_id, created_at=manifest.get("created_at"), notes_count=len(manifest["notes"]),
                    records_count=len(rows), left_out=list(manifest.get("left_out", [])),
@@ -369,12 +376,12 @@ def _verify_archive(archive_path: Path, *, max_bytes: int | None = None) -> dict
             try:
                 if app_ws[0] != manifest.get("workspace_marker_sha256") or json.loads(app_ws[1].decode("utf-8")).get("format_version") != WORKSPACE_FORMAT_VERSION:
                     fail("invalid_workspace_marker", ".aikb/workspace.json invalid or hash mismatch", ".aikb/workspace.json")
-            except (UnicodeDecodeError, ValueError, AttributeError):
+            except (UnicodeDecodeError, ValueError, AttributeError, RecursionError):
                 fail("invalid_workspace_marker", ".aikb/workspace.json is not valid JSON", ".aikb/workspace.json")
         for rel, meta in sorted(manifest["notes"].items()):
             if prob := _unsafe_path(rel):
                 fail("unsafe_path", f"unsafe note path ({prob}): {rel}", rel)
-            elif rel != note_dates.FILE and (rel.lower() == ".git" or rel.lower().startswith((".git/", "_records/", ".aikb/"))):
+            elif rel != note_dates.FILE and device_grants.is_private(rel):
                 fail("forbidden_file", f"forbidden path in notes: {rel}", rel)
             elif not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
                 fail("invalid_manifest", f"missing hash for {rel}", rel)
@@ -449,6 +456,8 @@ def restore(file: str | Path, empty_folder: str | Path, accept_damage: bool = Fa
             for folder in streamed_dirs: ledger.sync_dir(folder)
             if renamed and note_dates.FILE in intact_notes:
                 note_dates.place(_fs_path(stage), note_dates.renamed(note_dates.on_disk(_fs_path(stage)) or b"", {unicodedata.normalize("NFC", old): new for old, new in path_map.items()}))
+            if set(os.listdir(_fs_path(stage / ".aikb"))) - {"workspace.json", note_dates.FILE.rpartition("/")[2]} or any(os.path.lexists(_fs_path(stage / own)) for own in (".git", ledger.DIR)):
+                raise ArchiveError("a note has the name of one of AIKB's own files")  # what is on the disk counts, whatever its name was
             step("notes_extracted")
             wanted = ["manifest.json", "_records/workspace.json", *(f"_records/{row['path']}" for row in rec_manifest["records"]
                                                                     if row.get("path") is not None and row["id"] not in damaged_record_set)]

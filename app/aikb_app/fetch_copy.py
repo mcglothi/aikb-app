@@ -128,10 +128,13 @@ def get(url, destination, login=None):
             return _no("not_an_aikb")
         for path in repo.paths("ls-tree", "-r", "-z", "--name-only", theirs):  # Mac and Windows do not tell .AIKB from .aikb
             top = path.partition("/")[0]
-            if path.lower() == device_grants.GRANTS or top != top.lower() and top.lower() in (".aikb", record_sync.ledger.DIR):
+            own = (".aikb", record_sync.ledger.DIR)
+            if device_grants.is_grants(path) or top not in own and device_grants.same_name(top) in own:
                 return _no("unsafe")  # nobody else's repository decides what an assistant may see here
         repo.out("symbolic-ref", "HEAD", f"refs/heads/{branch}")
         repo.out("checkout", "-q", "-B", branch, "--track", f"origin/{branch}", timeout=1800)
+        if record_sync.ledger.is_link(part / ".aikb") or os.path.lexists(part / device_grants.GRANTS):  # whatever its name was
+            return _no("unsafe")
         if device_grants.ensure_local_exclusion(part):
             raise OSError("cannot keep access rights out of Git")
         empty = folder.exists()

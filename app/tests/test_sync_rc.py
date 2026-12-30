@@ -32,6 +32,12 @@ class SyncIntegration(unittest.TestCase):
         git(self.a, "init", "-q", "-b", "main")
         git(self.a, "remote", "add", "origin", str(self.remote))
 
+    def test_only_this_folder_is_looked_at(self):
+        other = self.root / "other"
+        git(self.root, "init", "-q", str(other))
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git")}):  # as inside a Git hook
+            self.assertEqual(sync_frontend._git(self.a, "remote", "get-url", "origin").stdout.strip(), str(self.remote))
+
     def service(self, path):
         return AikbM1Service(path, self.root / (path.name + "-stage"))
 
@@ -68,6 +74,27 @@ class SyncIntegration(unittest.TestCase):
         self.assertEqual(sync_frontend.sync(self.a, push=True, resolver=self.private)["status"], "pushed")
         self.assertEqual(sync_frontend.sync(b, resolver=self.private)["status"], "pulled_ff")
         self.assertEqual((b / "personal/note.md").read_text(), "# A reviewed note\n")
+
+    def test_grants_from_the_remote_never_replace_the_ones_here(self):
+        """Mac and Windows take Grants.json for grants.json, and Git replaces a file it ignores."""
+        self.service(self.a).set_assistant_access("codex", mode="read-write", domains=["personal"])
+        git(self.a, "add", ".aikb/workspace.json")
+        git(self.a, "commit", "-qm", "format marker")
+        git(self.a, "push", "-q", "origin", "main")
+        mine, start = (self.a / ".aikb/grants.json").read_bytes(), git(self.a, "rev-parse", "HEAD").strip()
+        theirs = self.root / "theirs.json"
+        theirs.write_text('{"assistants": {"codex": {"mode": "read", "domains": ["personal", "work"]}}}')
+        blob = git(self.a, "hash-object", "-w", str(theirs)).strip()
+        for name in ("Grants.json", "grant\u017f.json", "grants.json"):
+            with self.subTest(name=ascii(name)):
+                index = {**os.environ, "GIT_INDEX_FILE": str(self.root / "index")}
+                run = lambda *args: subprocess.run(["git", *args], cwd=self.a, env=index, capture_output=True, text=True, check=True).stdout.strip()
+                run("read-tree", start)
+                run("-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", f"100644,{blob},.aikb/{name}")
+                commit = git(self.a, "commit-tree", run("write-tree"), "-p", start, "-m", "x").strip()
+                git(self.a, "push", "-q", "-f", "origin", f"{commit}:main")
+                self.assertEqual(sync_frontend.sync(self.a, resolver=self.private)["status"], "device_grants_in_git")
+                self.assertEqual((self.a / ".aikb/grants.json").read_bytes(), mine)
 
     def test_format_two_sync_refuses_a_stale_workspace(self):
         self.service(self.a)

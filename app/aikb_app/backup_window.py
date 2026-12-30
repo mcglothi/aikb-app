@@ -18,6 +18,7 @@ LEFT_OUT_REASONS = {
     "link": "skipped because it is a symbolic link or shortcut",
     "unreadable": "could not be read (check file permissions)",
     "not_regular": "skipped because it is not a regular file",
+    "own_name": "skipped because Windows or a Mac could take its name for one of AIKB's own folders",
 }
 
 _NON_FATAL_CODES = frozenset({"damaged_note", "damaged_record"})

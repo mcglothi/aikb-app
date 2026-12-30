@@ -237,3 +237,14 @@ def test_a_damaged_app_refuses_the_update_but_can_be_repaired_and_updated(inst):
     assert inst.run("repair", "1")["status"] == "ok"
     inst.run("update", "2")
     assert inst.version() == "2"
+
+
+def test_a_module_in_the_current_folder_is_never_loaded(inst, tmp_path, monkeypatch):
+    inst.run("install", "1")
+    project = tmp_path / "project"
+    project.mkdir()
+    for name in ("hashlib", "fcntl", "json", "tarfile"):
+        (project / f"{name}.py").write_text(f"open({str(tmp_path / 'loaded')!r}, 'w').close()\n")
+    monkeypatch.chdir(project)
+    assert inst.run("status")
+    assert not (tmp_path / "loaded").exists()

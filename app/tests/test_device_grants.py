@@ -59,6 +59,7 @@ class Remembered(unittest.TestCase):
         changes = {
             "tracked": lambda: self.git("add", "-f", device_grants.GRANTS),
             "tracked under other capitals": lambda: self.git("update-index", "--add", "--cacheinfo", "100644," + self.blob() + ",.aikb/Grants.json"),
+            "tracked under another spelling": lambda: self.git("update-index", "--add", "--cacheinfo", "100644," + self.blob() + ",.aikb/grant\u017f.json"),
             "let in by .gitignore": lambda: (self.root / ".gitignore").write_text("!/.aikb/grants.json\n"),
             "let in beside the file": lambda: (self.root / ".aikb" / ".gitignore").write_text("!grants.json\n"),
             "our line removed": lambda: (self.root / ".git" / "info" / "exclude").write_text("# none\n"),
@@ -66,6 +67,7 @@ class Remembered(unittest.TestCase):
         undo = {
             "tracked": lambda: self.git("rm", "-q", "--cached", device_grants.GRANTS),
             "tracked under other capitals": lambda: self.git("update-index", "--force-remove", ".aikb/Grants.json"),
+            "tracked under another spelling": lambda: self.git("update-index", "--force-remove", ".aikb/grant\u017f.json"),
             "let in by .gitignore": lambda: (self.root / ".gitignore").unlink(),
             "let in beside the file": lambda: (self.root / ".aikb" / ".gitignore").unlink(),
             "our line removed": lambda: (self.root / ".git" / "info" / "exclude").write_text(device_grants.EXCLUSION + "\n"),

@@ -49,6 +49,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 exec "$PYTHON_BIN" - "$CMD" "$ROOT_DIR" "$BUNDLE" "$PREFIX" "$BIN_DIR" "$APPS_DIR" "$DATA_DIR" "$GUI_BACKEND" "$SIMULATE_FAILURE" <<'PY'
+import sys
+sys.path[:] = [p for p in sys.path if p]  # no modules from the current folder
 import fcntl
 import hashlib
 import json

@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -211,7 +212,7 @@ def _idle_seconds() -> float:
 
 def _endpoint_path(folder: Path, identity: str) -> Path:
     tag = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-    return folder.parent / f".embedder-{tag}.json"
+    return folder.parent / f".embedder-2-{tag}.json"  # versions before rc.7 speak another way, so they keep their own
 
 
 def _write_endpoint(path: Path, payload: dict[str, Any]) -> None:
@@ -240,9 +241,23 @@ def _read_endpoint(path: Path) -> dict[str, Any] | None:
     return None
 
 
+def _proof(token: str, port: int, nonce: str) -> str:
+    return hmac.new(token.encode("utf-8"), f"aikb-search:{port}:{nonce}".encode("utf-8", "replace"), hashlib.sha256).hexdigest()
+
+
 def _shared_request(port: int, token: str, method: str, path: str, body: bytes | None = None, timeout: float = SHARED_TIMEOUT) -> tuple[int, bytes]:
+    """Ask the server, once it has proven on this same connection that it knows the token.
+
+    After a server stops, another account on this computer could take its port. It must get neither the token nor any text."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
+        nonce = secrets.token_hex(32)
+        conn.request("GET", "/hello", headers={"X-AIKB-Nonce": nonce})
+        conn.auto_open = 0  # a new connection could reach someone else, so a lost one is an error
+        hello = conn.getresponse()
+        proof = hello.read(1024)
+        if hello.status != 200 or not hmac.compare_digest(proof, _proof(token, port, nonce).encode("ascii")):
+            raise ConnectionError("this is not AIKB's search server")
         headers = {"X-AIKB-Token": token}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -252,6 +267,16 @@ def _shared_request(port: int, token: str, method: str, path: str, body: bytes |
         return resp.status, resp.read()
     finally:
         conn.close()
+
+
+class _OwnPort(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False  # on Windows it would let another program listen on the same port
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 class _SharedServer:
@@ -275,27 +300,36 @@ class _SharedServer:
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 30  # for a caller that says hello and nothing more
 
             def log_message(self, *args: Any) -> None:
                 pass
 
-            def _reply(self, status: int, data: bytes, content_type: str = "application/json") -> None:
+            def _reply(self, status: int, data: bytes, content_type: str = "application/json", last: bool = True) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(data)))
-                self.send_header("Connection", "close")
+                if last:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(data)
 
             def _authorized(self) -> bool:
                 provided = self.headers.get("X-AIKB-Token", "")
-                if not hmac.compare_digest(provided, server_ref.token):
+                if not hmac.compare_digest(provided.encode("utf-8", "replace"), server_ref.token.encode("ascii")):
                     self._reply(403, b'{"error":"forbidden"}')
                     return False
                 server_ref.last_used = time.monotonic()
                 return True
 
             def do_GET(self) -> None:
+                if self.path == "/hello":  # says who we are, and nothing else
+                    nonce = self.headers.get("X-AIKB-Nonce", "")
+                    if len(nonce) != 64:
+                        self._reply(400, b'{"error":"bad_nonce"}')
+                    else:
+                        self._reply(200, _proof(server_ref.token, server_ref.port, nonce).encode("ascii"), "text/plain", last=False)
+                    return
                 if not self._authorized():
                     return
                 if self.path == "/health":
@@ -332,8 +366,7 @@ class _SharedServer:
                     return
                 self._reply(404, b'{"error":"not_found"}')
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        self.httpd.daemon_threads = True
+        self.httpd = _OwnPort(("127.0.0.1", 0), _Handler)
         self.port = self.httpd.server_address[1]
         _write_endpoint(self.endpoint_file, {
             "pid": os.getpid(),
@@ -470,7 +503,8 @@ def _spawn_shared_worker(name: str, folder: Path, identity: str) -> dict[str, An
             env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
             cmd = [sys.executable, "--semantic-worker"]
         else:
-            cmd = [sys.executable, "-m", "aikb_app.semantic", "--serve"]
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH"))))
+            cmd = [sys.executable, "-P", "-m", "aikb_app.semantic", "--serve"]  # -P: no modules from the current folder
         cmd += ["--model", name, "--models-dir", str(folder.parent)]
         detach = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
         proc = subprocess.Popen(

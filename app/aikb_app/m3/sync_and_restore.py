@@ -668,9 +668,13 @@ def sync_workspace_with_remote(
             "message": "The remote workspace has an incompatible or unknown format. Upgrade every device and verify the format marker before syncing.",
             "remote_format": remote_fmt, "client_format": client_format, "pushed": False, "safety": safety,
         }
-    local_grants = _git(ws_dir, "ls-files", "--", ".aikb/grants.json", check=False)
-    remote_grants = _git(ws_dir, "ls-tree", "--name-only", "FETCH_HEAD", "--", ".aikb/grants.json", check=False)
-    if local_grants.returncode or remote_grants.returncode or local_grants.stdout.strip() or remote_grants.stdout.strip():
+    from aikb_app import device_grants
+    def names(*args):
+        listed = subprocess.run([filelock.git_executable(), *args], cwd=str(ws_dir), capture_output=True, check=False)
+        return None if listed.returncode else [os.fsdecode(p) for p in listed.stdout.split(b"\0") if p]
+    here, there = names("ls-files", "-z"), names("ls-tree", "-r", "-z", "--name-only", "FETCH_HEAD")
+    # In any spelling: Git ignores this file here, so a merge would replace it without a word.
+    if here is None or there is None or any(map(device_grants.is_grants, [*here, *there])):
         return {"status": "device_grants_in_git", "message": "Device grants cannot be synchronized. Review the local and remote Git indexes.", "pushed": False}
 
     local_head = _git(ws_dir, "rev-parse", "HEAD").stdout.strip()
