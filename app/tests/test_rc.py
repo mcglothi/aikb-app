@@ -236,7 +236,7 @@ class EntryPoints(unittest.TestCase):
 
     def test_version(self):
         r = self.run_main("--version")
-        self.assertEqual(json.loads(r.stdout)["version"], "2.0.0-rc.7")
+        self.assertEqual(json.loads(r.stdout)["version"], "2.0.0-rc.8")
 
     @unittest.skipUnless(os.name == "nt", "only Windows looks in the current folder first")
     def test_a_program_in_the_project_folder_is_never_started(self):

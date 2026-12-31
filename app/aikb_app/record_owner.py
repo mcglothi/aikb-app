@@ -3,7 +3,7 @@ import re
 import sqlite3
 from functools import wraps
 
-from aikb_app import app_settings, first_steps, inbox, legacy_markdown as notes, memory_store as memories, platform_dirs, scope_names, session_history
+from aikb_app import app_settings, first_steps, inbox, legacy_markdown as notes, memory_store as memories, note_memories, platform_dirs, scope_names, session_history
 from aikb_app.m1.screening import INJECTION_PATTERNS, SECRET_PATTERNS
 from aikb_app.storage.records import SCOPE, TOPIC_ERROR, new_id, scopes_of
 from aikb_app.storage.ledger import HistoryLost
@@ -141,7 +141,7 @@ class RecordOwner:
                 | {p["scope"] for p in proposals if not p.get("unreadable") and p.get("scope")}
                 | own
             )
-            return dict(status="ok", unfinished=pending, inbox=proposals, new=new,
+            return dict(status="ok", unfinished=pending, inbox=proposals, new=new, note_reviews=note_memories.review_count(root),
                         readers=_readers_by_scope(self.m1, all_scopes), scope_names={k: v for k, v in names.items() if v}, own_scopes=sorted(own),
                         git_remote=_local_git_remote_state(root), first_steps=first_steps.look(root), settings=app_settings.read(), history_kept=session_history.any_kept(), last_used=first_steps.last_used(root),
                         **{**overview, "scopes": sorted({*overview.get("scopes", []), *own} - removed)})

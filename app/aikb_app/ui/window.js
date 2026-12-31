@@ -18,6 +18,7 @@
     bot: [["rect", { x: "4", y: "8", width: "16", height: "11", rx: "3" }], ["path", { d: "M12 8V4M9 13v1M15 13v1" }]],
     sync: [["path", { d: "M20 11a8 8 0 0 0-14-5L3 9M4 13a8 8 0 0 0 14 5l3-3M3 4v5h5M21 20v-5h-5" }]],
     set: [["path", { d: "M4 7h10M18 7h2M4 17h2M10 17h10" }], ["circle", { cx: "16", cy: "7", r: "2" }], ["circle", { cx: "8", cy: "17", r: "2" }]],
+    feedback: [["path", { d: "M4 4h16v12H9l-5 4zM8 8h8M8 12h5" }]],
     help: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M9.5 9.5a2.5 2.5 0 0 1 4.8.8c0 1.6-2.3 2-2.3 3.4M12 17h.01" }]],
     chevron: [["path", { d: "M9 5l7 7-7 7" }]],
     back: [["path", { d: "M15 5l-7 7 7 7" }]],
@@ -1003,6 +1004,7 @@
       draw(openNote || openMemory || openMsg || (view === "past" && past.open) ? "back" : undefined);
       if (view === "past" && !past.open) past.words ? searchPast() : loadPast(false);
       if (view === "meld") loadMeld();
+      if (view === "feedback") loadFeedback();
       if (view === "bot" && !harnesses) loadHarnesses();
     });
   }
@@ -1013,6 +1015,9 @@
     stopNavigationReads();
     leaveEditAndRun(() => {
       chosen = true;
+      if (nextView === "feedback" && view !== nextView && !feedbackDraft.text) {
+        feedbackDraft.where = feedbackScreens[view] || "";
+      }
       view = nextView; told = null;
       scopeFilter = nextScope || "";
       tagFilter = nextTag || "";
@@ -1049,6 +1054,7 @@
         else loadNotes(false);
       } else {
         draw();
+        if (view === "feedback") loadFeedback();
         if (view === "bot") {
           harnessOpen = guides = null;
           guideOpen = "";
@@ -1074,6 +1080,7 @@
     bot: "Connect your assistants and choose what each can read or save.",
     sync: "Keep your AIKB up to date across computers and make backups.",
     set: "Choose how AIKB looks and works on this computer.",
+    feedback: "Write and review feedback about AIKB.",
     help: "Find help, check for updates, or get in touch with support.",
   };
   const menuTip = el("div", { cls: "window-tooltip", id: "section-tooltip", role: "tooltip", hidden: true });
@@ -1126,11 +1133,11 @@
       el("b", { text: label }),
       count > 0 ? el("i", { text: String(count) }) : null,
       hint ? el("i", { text: hint }) : null,
-      (targetView === "inbox" || targetView === "msg") && count > 0 ? el("span", { cls: "pip", "aria-hidden": "true" }) : null
+      (targetView === "inbox" || targetView === "msg") && count > 0 || targetView === "note" && hint ? el("span", { cls: "pip", "aria-hidden": "true" }) : null
     );
     const text = sectionHints[targetView];
     const description = el("span", { hidden: true, id: "section-description-" + targetView, text });
-    button.setAttribute("aria-label", label + (count ? " (" + count + ")" : ""));
+    button.setAttribute("aria-label", label + (count ? " (" + count + ")" : "") + (hint ? ", " + hint : ""));
     button.setAttribute("aria-describedby", description.id);
     button.appendChild(description);
     const title = button.title;
@@ -1170,7 +1177,9 @@
       msgMeta.available ? menuItem("meld", "Mind Meld", 0, "meld") : null,
       (records.settings || {}).keep_history || records.history_kept ? menuItem("past", "History", 0, "past") : null,
       menuItem("mem", "Memories", memCount, "mem"),
-      noteList.total || noteList.guides || noteList.message || view === "note" ? menuItem("note", "Notes", noteList.total, "note") : null,
+      noteList.total || noteList.guides || noteList.message || records.note_reviews || view === "note" ? menuItem("note", "Notes", noteList.total, "note",
+        records.note_reviews ? { title: "Notes · suggestions from " + records.note_reviews + (records.note_reviews === 1 ? " note" : " notes") + " to review" } : null,
+        records.note_reviews ? records.note_reviews + " to review" : "") : null,
       menuItem("bot", "Assistants", 0, "bot"),
       menuItem("sync", "Sync and backup", 0, "sync"),
       el("div", { cls: "menu-gap" }),
@@ -1196,6 +1205,7 @@
       newerVersion ? el("button", { cls: "mi", type: "button", id: "menu-update", title: "AIKB " + newerVersion + " is out", "aria-label": "New version: AIKB " + newerVersion + " is out", on: () => goView("help", "") },
         iconSvg("down"), el("b", { text: "New version" }), el("span", { cls: "pip", "aria-hidden": "true" })) : null,
       menuItem("set", "Settings", 0, "set"),
+      menuItem("feedback", "Feedback", feedbackNotes.length, "feedback"),
       menuItem("help", "Help and support", 0, "help"),
     ];
     fill(menuEl, ...items);
@@ -1404,6 +1414,80 @@
     draw(focusTarget);
   }
 
+  // Reads everything first, then changes the data and the page in one step, or neither. Never stops a read someone asked for.
+  async function readQuietly() {
+    if (overviewTurn !== overviewShown || (view === "mem" && memoryListKey !== memoryKey())) return false;  // a read is on its way
+    const api = recordApi(), key = memoryKey(), at = [overviewTurn, pageReqId, navigationVersion].join();
+    const now = await api.get_overview();
+    const plain = !searchQuery && !scopeFilter && !tagFilter && !showDeleted && sorts.mem.value === "newest";
+    const list = plain ? now.workspace?.records : await api.record_overview(searchQuery, scopeFilter, showDeleted, null, sorts.mem.value, tagFilter);
+    const mail = await api.messages_summary().catch(() => null);
+    if (!list || !calm() || key !== memoryKey() || at !== [overviewTurn, pageReqId, navigationVersion].join() ||
+      now.workspace.workspace_id !== STATE?.workspace?.workspace_id) return false;
+    const front = inboxRows()[inboxAt]?.id;
+    pageReqId++;  // an older answer no longer counts
+    STATE = now;
+    records = list;
+    memoryListKey = key;
+    recordScopeNames = records.scope_names || {};
+    totalMemories = typeof records.total_memories === "number" ? records.total_memories : (records.memories || []).length;
+    if (mail?.status === "ok") msgMeta.owner_unread = mail.owner_unread || 0;
+    const rows = inboxRows(), still = rows.findIndex(p => p.id === front);
+    inboxAt = still >= 0 ? still : Math.max(0, Math.min(inboxAt, rows.length - 1));
+    if (view === "inbox" && rows[inboxAt]?.id !== front) draw();  // another suggestion: no button keeps the focus, or Enter could approve it unread
+    else if (view === "inbox" || view === "mem") keepPlace(drawAsTyped);
+    else drawMenuInPlace();
+    return true;
+  }
+
+  // Nothing is being written, chosen, read closely or saved, so the page may be drawn again under the person's hands
+  function calm() {
+    const at = document.activeElement, chosenText = window.getSelection();
+    return !busy && !loadingMore && !rowMenu && !editing && !adding && !composingMsg && !openMemory && !openNote && !noteReview &&
+      !savedSelected && !memorySelected && !inboxSelected && !msgSelected && !noteSelection &&
+      !(view === "feedback" && (feedbackEdit || feedbackReview || feedbackSelected.size)) &&
+      !document.querySelector("dialog[open]") && !mainEl.querySelector(".label-editor:not([hidden])") &&
+      !(chosenText && !chosenText.isCollapsed && mainEl.contains(chosenText.anchorNode)) &&
+      !(mainEl.contains(at) && /^(INPUT|SELECT|TEXTAREA)$/.test(at.tagName) && !["q", "note-q"].includes(at.id));
+  }
+
+  function drawAsTyped() {
+    if (["q", "note-q"].includes(document.activeElement?.id)) drawAroundCursor();
+    else drawInPlace();
+  }
+
+  function keepPlace(redraw) {
+    const top = mainEl.querySelector(".body")?.scrollTop || 0;
+    const open = [...mainEl.querySelectorAll("details[open] > summary")].map(s => s.textContent);
+    redraw();
+    for (const s of mainEl.querySelectorAll("details > summary")) if (open.includes(s.textContent)) s.parentNode.open = true;
+    if (mainEl.querySelector(".body")) mainEl.querySelector(".body").scrollTop = top;
+  }
+
+  // What an assistant or a sync saved while the window was open
+  let seenMark = null, catching = false;
+  async function catchUp() {
+    if (catching) return;
+    catching = true;
+    try {
+      const res = await recordApi().whats_new().catch(() => null);
+      if (res?.status !== "ok" || res.mark === seenMark || !calm()) return;
+      if (view === "mem" && records.paged) return;  // more pages are open
+      if (!await readQuietly()) return;
+      if (view === "note" && !await loadNotesQuietly()) return;
+      seenMark = res.mark;
+    } catch (_) {
+      // The next look tries again
+    } finally {
+      catching = false;
+    }
+  }
+
+  async function watchNews() {
+    await Promise.all([catchUp(), loadFeedback()]);
+    setTimeout(watchNews, 3000);
+  }
+
   async function loadMemories(append, skipDraw) {
     const req = ++pageReqId;
     const key = memoryKey();
@@ -1423,6 +1507,7 @@
       if (append) {
         records = {
           ...res,
+          paged: true,
           memories: [...(records.memories || []), ...(res.memories || [])],
           rejections: [...(records.rejections || []), ...(res.rejections || [])],
         };
@@ -1542,7 +1627,7 @@
       showToast("Could not undo that change. Refresh and try again.", "err");
     } finally {
       release();
-      draw("primary");
+      draw(noteReview?.groups && view === "note" && !openNote ? "note-review-all" : "primary");
     }
   }
 
@@ -3485,6 +3570,22 @@
     $("note-q").focus();
   }
 
+  // Returns false when it has to be tried again
+  async function loadNotesQuietly() {
+    const mine = noteAsk, asked = notesKey();
+    if (noteList.asked !== asked) return false;  // another list is on its way
+    const res = await recordApi().note_list(noteQuery, noteFolder, false, null, sorts.note.value,
+      foldAllNotes ? { except: [...foldedNotes] } : [...foldedNotes], noteQuery.trim() ? "all" : noteMode).catch(() => null);
+    if (mine !== noteAsk || asked !== notesKey() || view !== "note" || res?.status !== "ok" || !calm()) return false;
+    const at = noteList.notes[noteAt]?.path;
+    noteList = noteGuides || (noteList.notes.length > res.notes.length && noteList.notes.length > 100)
+      ? { ...noteList, conversion: res.conversion }  // more is open below: only the box on top is new
+      : { ...res, asked };
+    noteAt = Math.max(0, noteList.notes.findIndex(n => n.path === at));
+    keepPlace(drawAsTyped);
+    return true;
+  }
+
   async function readNote(row, at) {
     clearTimeout(searchTimer);  // a search that waits would take this click's place
     const mine = ++noteAsk;
@@ -3541,12 +3642,7 @@
     const navigation = navigationVersion;
     return noteAction(() => recordApi().note_memory_group(id), res => {
       if (navigation !== navigationVersion || view !== "note" || openNote) return;
-      const kept = noteEdits.get(id);
-      noteReview = { ...res, rows: (res.rows || []).map((row, i) => {
-        const mine = kept?.rows[i];
-        if (mine?.edited) return { ...row, text: mine.text, topic: mine.topic, checked: mine.checked, edited: true };
-        return { ...row, checked: row.status === "clean" && mine?.checked !== false || row.status === "warn" && Boolean(mine?.checked) };
-      }) };
+      noteReview = withNoteEdits(res);
       draw("note-review");
     });
   }
@@ -3554,7 +3650,7 @@
   async function decideNoteReview(review, action) {
     return noteAction(() => {
       const selection = review.rows.flatMap((row, index) => row.checked ? [{
-        index, text: row.text, topic: row.topic, confirmation: row.status === "warn" ? row.reasons : null,
+        index, position: row.position, text: row.text, topic: row.topic, confirmation: row.status === "warn" ? row.reasons : null,
       }] : []);
       return recordApi().note_memory_decide(review.id, action, selection);
     }, async res => {
@@ -3574,36 +3670,263 @@
     });
   }
 
+  function withNoteEdits(group) {
+    const kept = new Map((noteEdits.get(group.id)?.rows || []).map(row => [row.position, row]));
+    return { ...group, rows: (group.rows || []).map(row => {
+      const mine = kept.get(row.position);
+      if (mine?.edited) return { ...row, text: mine.text, topic: mine.topic, checked: mine.checked, edited: true,
+        confirmation: mine.confirmation, problem: mine.problem };
+      return { ...row, checked: row.status === "clean" ? mine?.checked ?? !row.left :
+        row.status === "warn" && Boolean(mine?.checked), problem: mine?.problem };
+    }) };
+  }
+
+  function openNoteReviewAll() {
+    const navigation = navigationVersion;
+    return noteAction(() => recordApi().note_memory_groups(), res => {
+      if (navigation !== navigationVersion || view !== "note" || openNote) return;
+      noteReview = { groups: res.groups.map(withNoteEdits) };
+      draw("note-review-all");
+    });
+  }
+
+  function noteReviewFocus() {
+    const count = noteList.conversion?.review_count;
+    return noteReview?.groups ? "note-review-all" : count > 1 ? "review-all" : count ? "review-next" : "notes-heading";
+  }
+
+  async function decideNoteReviewAll(review, skip) {
+    const ids = review.groups.map(group => group.id);
+    const total = review.groups.reduce((sum, group) => sum + group.rows.length, 0);
+    if (skip && !await recordConfirm("Skip the rest?",
+      "You will throw away " + total + (total === 1 ? " suggestion. " : " suggestions. ") + "Your notes stay.", "Skip the rest")) return;
+    const navigation = navigationVersion;
+    await noteAction(() => skip ? recordApi().note_memory_skip_many(ids) :
+      recordApi().note_memory_decide_many(review.groups.map(group => ({
+        id: group.id, count: group.rows.length,
+        selection: group.rows.flatMap((row, index) => !group.changed && row.checked ? [{
+          index, text: row.text, topic: row.topic, confirmation: row.confirmation ?? (row.status === "warn" ? row.reasons : null),
+        }] : []),
+        edited: group.rows.flatMap((row, index) => row.edited ? [index] : []),
+      }))), async res => {
+      const result = await recordApi().note_memory_groups().catch(() => null);
+      const reviewed = new Set(ids);
+      const left = result?.groups?.filter(group => reviewed.has(group.id));
+      const byNote = new Map();
+      for (const issue of res.problems) {
+        if (!byNote.has(issue.id)) byNote.set(issue.id, new Map());
+        byNote.get(issue.id).set(issue.index, issue);
+      }
+      const saved = res.count ? res.count + (res.count === 1 ? " memory saved from " : " memories saved from ") +
+        res.notes + (res.notes === 1 ? " note." : " notes.") : res.revision ? "Your memories were saved." : "";
+      if (res.revision) {
+        historyCache.clear();
+        showToast(saved, "ok", res.revision, null, "note-memories");
+        await refreshOverview(false);
+      } else {
+        showToast(skip && !res.problems.length ? "Suggestions skipped." :
+          left?.length ? "You still have suggestions to review." : "No memories saved.", "ok");
+      }
+      if (left) {
+        const waiting = new Map(left.map(group => [group.id, group]));
+        for (const group of review.groups) {
+          const positions = new Set(waiting.get(group.id)?.rows?.map(row => row.position));
+          const issues = byNote.get(group.id) || new Map();
+          if (noteEdits.has(group.id) || issues.size) {
+            const rows = group.rows.filter((row, index) => {
+              const issue = issues.get(index);
+              if (issue) Object.assign(row, { checked: false, confirmation: issue.confirmation,
+                problem: issue.confirmation?.map(recordReason).join(" ") || issue.message });
+              if (!issues.has(undefined)) row.checked = false;
+              return positions.has(row.position) && (row.edited || issue);
+            });
+            if (rows.length) noteEdits.set(group.id, { rows });
+            else noteEdits.delete(group.id);
+          }
+        }
+        if (noteReview === review) {
+          noteReview = left.length ? { groups: left.map(group => ({
+            ...withNoteEdits(group),
+            message: byNote.get(group.id)?.get(undefined)?.message || group.message,
+          })), message: "You still have suggestions to review." } : null;
+        }
+      } else if (noteReview === review) noteReview = null;
+      await loadNotes(false);
+      if (view === "note" && !openNote && navigation === navigationVersion) {
+        draw(noteReviewFocus());
+      }
+    });
+  }
+
+  function drawNoteReviewAll(review) {
+    const count = el("div", { role: "status" });
+    const controls = [];
+    let ticked = 0, total = 0;
+    const save = actionBtn("Save selected", "", () => decideNoteReviewAll(review, false), "go", null, () => ticked > 0);
+    function update() {
+      count.textContent = ticked + " of " + total + " selected";
+      updateAvailability(save);
+    }
+    function tickAll(safe) {
+      for (const group of controls) group.tick(safe, safe);
+      update();
+    }
+    const panel = el("section", { cls: "steps", id: "note-review-all", "aria-labelledby": "note-review-all-title" },
+      el("div", { cls: "note-review-bar" },
+        el("h2", { id: "note-review-all-title", text: "Review all", tabindex: "-1", "data-focus": "note-review-all" }),
+        count,
+        el("div", { cls: "btn-row" },
+          actionBtn("Select all safe ones", "", () => tickAll(true)),
+          actionBtn("Clear all", "", () => tickAll(false)), save,
+          actionBtn("Skip the rest", "", () => decideNoteReviewAll(review, true)),
+          actionBtn("Back to notes", "", () => { noteReview = null; draw(noteReviewFocus()); }))));
+    if (review.message) panel.append(el("p", { text: review.message }));
+    for (const group of review.groups) {
+      const groupCheck = el("input", { type: "checkbox", on: () => {
+        const safe = rows.some(row => row.safe() && !row.check.disabled && !row.check.checked);  // a flagged line is only ticked by itself
+        control.tick(safe, safe);
+        update();
+      } });
+      const rows = [];
+      function syncCheck() {
+        const enabled = rows.filter(row => !row.check.disabled);
+        groupCheck.disabled = !enabled.some(row => row.safe() || row.check.checked);
+        groupCheck.checked = enabled.length > 0 && enabled.every(row => row.check.checked);
+        groupCheck.indeterminate = !groupCheck.checked && enabled.some(row => row.check.checked);
+      }
+      const control = { tick(value, safeOnly) {
+        for (const row of rows) {
+          if (!row.check.disabled && (!safeOnly || row.safe())) row.set(value);
+        }
+        syncCheck();
+      } };
+      controls.push(control);
+      const section = el("section", { cls: "note-review-group" },
+        el("h3", {}, actionBtn(group.path, "", () => readNote({ path: group.path }))),
+        el("label", { cls: "check-inline" }, groupCheck, "Select this note", el("span", { cls: "sr-only", text: " " + group.path })));
+      if (group.message || group.changed || group.interrupted || group.revision || !group.rows.length) {
+        section.append(el("p", { cls: "muted", text: group.message || (group.changed ?
+          "The note or the assistant’s access changed." : group.interrupted ? "The save was interrupted. Check your choices." :
+          group.revision ? "These memories were saved." : "No memories were suggested.") }));
+      }
+      group.rows.forEach((row, index) => {
+        const check = el("input", { type: "checkbox", checked: !group.changed && row.checked,
+          disabled: group.changed || !row.edited && ["blocked", "duplicate"].includes(row.status),
+          "aria-label": "Save memory " + (index + 1) + " from " + group.path,
+          on: () => { set(check.checked); syncCheck(); update(); } });
+        if (check.checked) ticked++;
+        total++;
+        let counted = check.checked;
+        function set(value) {
+          if (value !== counted || row.checked !== value) {
+            ticked += Number(value) - Number(counted);
+            counted = row.checked = value;
+            noteEdits.set(group.id, group);
+          }
+          check.checked = value;
+        }
+        const reason = el("p", { cls: "muted", text: row.problem || [...row.reasons.map(recordReason), row.duplicate].filter(Boolean).join(" ") });
+        const summary = el("label", { cls: "note-review-text" }, check,
+          el("span", {}, row.text || "Blocked suggestion", row.topic ? el("small", { cls: "muted", text: row.topic }) : null));
+        const editor = el("div", { cls: "note-review-edit" });
+        const editButton = actionBtn("Edit", "", () => edit(true), "", {
+          "aria-label": "Edit memory " + (index + 1) + " from " + group.path,
+        }, () => !group.changed && row.editable);
+        function edit(focus) {
+          if (editor.childElementCount) return editor.querySelector("textarea").focus();
+          const text = el("textarea", { cls: "field-textarea", rows: 2, maxlength: 1000, "aria-label": "Memory " + (index + 1) });
+          const topic = el("input", { cls: "field-input", type: "text", maxlength: 60, "aria-label": "Topic " + (index + 1) });
+          text.value = row.text;
+          topic.value = row.topic;
+          function change() {
+            Object.assign(row, { text: text.value, topic: topic.value, edited: true, confirmation: undefined, problem: undefined });
+            noteEdits.set(group.id, group);
+            check.disabled = !row.text.trim() || !row.topic.trim();
+            if (check.disabled) set(false);
+            reason.textContent = "";
+            syncCheck();
+            update();
+          }
+          text.addEventListener("input", change);
+          topic.addEventListener("input", change);
+          summary.lastChild.hidden = true;
+          editButton.hidden = true;
+          editor.append(text, topic);
+          if (focus) text.focus();
+        }
+        if (row.edited) edit(false);
+        section.append(el("div", { cls: "note-review-row" }, summary, editButton, editor, reason));
+        rows.push({ check, set, safe: () => row.status === "clean" && !row.edited && !row.problem });
+      });
+      syncCheck();
+      panel.append(section);
+    }
+    update();
+    return panel;
+  }
+
   function drawNoteConversion() {
     const info = noteList.conversion;
-    if (!info || !(info.waiting || info.review_count)) return null;
+    if (!info || !(info.waiting || info.review_count || info.nothing.length)) return null;
     const review = info.review[0];
-    const prompt = el("details", { cls: "card-details" }, el("summary", { text: "Show the request" }),
+    const prompt = el("details", { cls: "card-details" }, el("summary", { text: "Show the prompt" }),
       el("pre", { cls: "code-out", text: info.request }));
-    const copy = copyButton(info.request, "Copy the request") || actionBtn("Copy the request", "", () => {
+    const copy = copyButton(info.request, "Copy the prompt") || actionBtn("Copy the prompt", "", () => {
       prompt.open = true;
       const range = document.createRange();
       range.selectNodeContents(prompt.querySelector("pre"));
       window.getSelection().removeAllRanges();
       window.getSelection().addRange(range);
     });
+    const names = Object.entries(assistantWorkspace().grants || {}).filter(([, g]) => g.mode === "read-write" && !g.paused && hasAccess(g)).map(([id]) => assistantName(id));
+    const step = (n, title, ...body) => el("li", { cls: "now" },
+      el("div", { cls: "step-title" }, el("span", { cls: "step-mark", "aria-hidden": "true", text: String(n) }), title), ...body);
     return el("section", { cls: "steps", id: "note-conversion", "aria-label": "Turn into memories" },
       el("div", { cls: "steps-head" }, el("h2", { text: "Turn into memories" })),
       STATE?.workspace?.capture_paused ? el("p", { cls: "warn", text: "Capturing is paused." }) : null,
-      info.waiting ? el("p", { text: info.waiting + (info.waiting === 1 ? " note waiting for an assistant." : " notes waiting for an assistant.") }) : null,
-      info.waiting ? el("p", { cls: "muted", text: "AIKB has no language model and sends nothing over the network itself, so paste the request into a connected assistant with Read and suggest access whose provider will see the chosen note text unless you use a local model." }) : null,
-      info.waiting ? el("div", { cls: "btn-row" }, copy) : null,
-      info.waiting ? prompt : null,
+      info.waiting ? el("p", { text: info.waiting + (info.waiting === 1 ? " note waiting" : " notes waiting") +
+        ". One of your AI assistants reads what you chose and suggests short memories from it. Nothing is saved until you have looked at them." }) : null,
+      info.waiting ? el("ol", {},
+        info.hidden.length ? el("li", { cls: "now" },
+          el("p", { cls: "banner warn", text: (info.hidden.length === 1 ? "One of these notes has" : info.hidden.length + " of these notes have") +
+            " text that looks like a password or key. AIKB leaves it out of what the assistant gets, but it cannot recognize every one. If a note should not leave this computer, skip it." }),
+          el("details", { cls: "card-details" }, el("summary", { text: info.hidden.length === 1 ? "Show the note" : "Show the notes" }),
+            ...info.hidden.map(path => el("div", { cls: "btn-row" }, el("span", { text: path }),
+              actionBtn("Skip this note", "", () => decideNoteReview({ id: info.pending[path], path, rows: [] }, "skip"), "", { "aria-label": "Skip this note: " + path }))))) : null,
+        step(1, "Copy the prompt", el("p", { cls: "muted", text: "A prompt is a message for an AI assistant. AIKB wrote this one for you." }),
+          el("div", { cls: "btn-row" }, copy), prompt),
+        step(2, "Paste it into a chat with your assistant, and send it", el("p", { cls: "muted", text: names.length
+          ? "Use " + new Intl.ListFormat("en", { type: "disjunction" }).format(names) + ". It needs access to the scope these notes are in."
+          : "None of your assistants may suggest memories yet. Give one Read and suggest access first." }),
+          names.length ? null : el("div", { cls: "btn-row" }, actionBtn("Choose access", "", () => goView("bot", "", true)))),
+        step(3, "Come back here to choose what to keep", el("p", { cls: "muted", text: "The suggestions show up on this page." }))) : null,
+      info.waiting ? el("p", { cls: "muted", text: "AIKB itself sends nothing. The company behind your assistant will see the text of the notes you chose, unless it uses a model on your own computer." }) : null,
       info.reading.length ? el("details", { cls: "card-details" }, el("summary", { text: "Notes handed to an assistant" }),
         ...info.reading.map(job => el("div", { cls: "btn-row" }, el("span", { text: job.path }),
           actionBtn("Skip this note", "", () => decideNoteReview({ ...job, rows: [] }, "skip"))))) : null,
       review ? el("div", { cls: "btn-row" },
         el("span", { text: info.review_count + (info.review_count === 1 ? " note ready for review." : " notes ready for review.") }),
-        actionBtn("Review next note", "", () => openNoteReview(review.id), "go", { "data-focus": "review-next" })) : null);
+        info.review_count > 1 ? actionBtn("Review all", "", openNoteReviewAll, "go", { "data-focus": "review-all" }) : null,
+        actionBtn("Review next note", "", () => openNoteReview(review.id), info.review_count > 1 ? "" : "go",
+          { "data-focus": "review-next" })) : null,
+      info.nothing.length ? el("details", { cls: "card-details", id: "notes-nothing" },
+        el("summary", { text: info.nothing.length + (info.nothing.length === 1 ? " note had nothing to save" : " notes had nothing to save") }),
+        el("p", { cls: "muted", text: "Your assistant found nothing worth keeping in " + (info.nothing.length === 1 ? "it" : "them") + ", so AIKB counts " +
+          (info.nothing.length === 1 ? "it" : "them") + " as done. Put a note back to choose it again." }),
+        info.nothing.length > 1 ? el("div", { cls: "btn-row" }, actionBtn("Put all back", "", () => putNotesBack(info.nothing))) : null,
+        ...info.nothing.map(path => el("div", { cls: "btn-row" }, el("span", { text: path }),
+          actionBtn("Put back", "", () => putNotesBack([path]), "", { "aria-label": "Put back: " + path })))) : null);
+  }
+
+  function putNotesBack(paths) {
+    return noteAction(() => recordApi().note_memory_put_back(paths), async () => {
+      showToast(paths.length === 1 ? "The note is to do again." : paths.length + " notes are to do again.", "ok");
+      await loadNotes(false, "notes-heading");
+    });
   }
 
   function drawNoteReview(review) {
-    const save = actionBtn("Save the ticked ones", "", () => decideNoteReview(review, "save"), "go", null,
+    const save = actionBtn("Save selected", "", () => decideNoteReview(review, "save"), "go", null,
       () => !review.changed && review.rows.some(row => row.checked));
     const update = () => updateAvailability(save);
     const title = el("h2", { text: review.path });
@@ -3612,7 +3935,7 @@
       el("div", { cls: "btn-row" }, actionBtn("Open note", "", () => readNote({ path: review.path })),
         actionBtn("Back to notes", "", () => { noteReview = null; draw("review-next"); })));
     if (review.revision) {
-      panel.append(el("p", { text: "All the ticked memories were saved." }),
+      panel.append(el("p", { text: "All the selected memories were saved." }),
         el("div", { cls: "btn-row" },
           actionBtn("Undo", "", async () => {
             await decideNoteReview(review, "skip");
@@ -3691,14 +4014,14 @@
     });
     folders.add(new Option("All folders", "*", false, noteFolder === null));
     for (const f of noteList.folders) folders.add(new Option(folderLabel(f.name) + " (" + f.count + ")", "/" + f.name, false, noteFolder === f.name));
-    const top = el("div", { cls: "top" }, el("h1", { text: "Notes" }), q, noteList.folders.length > 1 ? folders : null, el("div", { cls: "sp" }),
+    const top = el("div", { cls: "top" }, el("h1", { text: "Notes", tabindex: "-1", "data-focus": "notes-heading" }), q, noteList.folders.length > 1 ? folders : null, el("div", { cls: "sp" }),
       sortControl("note", () => loadNotes(false, "note-sort")),
       el("button", { cls: "ic", type: "button", title: "Refresh", on: () => loadNotes(false) }, iconSvg("refresh")));
 
     const body = el("div", { cls: "body" });
     if (noteList.message) body.appendChild(el("div", { cls: "banner err", text: noteList.message }));
     if (noteReview) {
-      body.appendChild(drawNoteReview(noteReview));
+      body.appendChild(noteReview.groups ? drawNoteReviewAll(noteReview) : drawNoteReview(noteReview));
       return [top, body];
     }
     const conversion = drawNoteConversion();
@@ -3823,7 +4146,7 @@
   function closeNote() {
     noteAsk++;  // the next note, if it was still being read, stays closed
     openNote = null;
-    draw("list-row");
+    draw(noteReview?.groups ? "note-review-all" : "list-row");
     if (noteList.asked !== notesKey()) loadNotes(false);
   }
 
@@ -4089,7 +4412,9 @@
   function drawAroundCursor() {
     const at = document.activeElement;
     const typed = mainEl.contains(at) && at.id && /^(INPUT|TEXTAREA)$/.test(at.tagName) ? [at.id, at.value, at.selectionStart, at.selectionEnd] : null;
+    const ticked = at.classList.contains("memory-check") ? at.closest(".row")?.dataset.memory : null;
     draw();
+    if (ticked) [...mainEl.querySelectorAll(".row")].find(row => row.dataset.memory === ticked)?.querySelector(".memory-check")?.focus({ preventScroll: true });
     const box = typed && $(typed[0]);
     if (!box || box.value !== typed[1]) return;
     box.focus({ preventScroll: true });
@@ -4251,7 +4576,7 @@
         buttons: () => [go("Choose access", () => goView("bot", "", true), true)] },
       { done: Boolean(found), title: "Ask it something",
         help: empty ? assistantName(empty) + " searched AIKB but found nothing. Check that it may read the place where you saved your memory."
-          : "Close and reopen " + app + ", start a new chat and paste this. The step is ticked when it finds your memory.",
+          : "Close and reopen " + app + ", start a new chat and paste this. The step is checked off when it finds your memory.",
         extra: () => el("pre", { cls: "code-out", text: FIRST_QUESTION }),
         buttons: () => [copyButton(FIRST_QUESTION, "Copy the question"), empty ? go("Choose access", () => goView("bot", "", true)) : null] },
       { done: Boolean(remote || open.local), title: remote ? "Connected to your repository" : "Keep a second copy",
@@ -4717,7 +5042,7 @@
       add ? null : el("p", { cls: "muted", text: "Add this to " + p.file + ", next to what is there." }),
       access ? el("div", { cls: "harness-access-choice" },
         el("h3", { text: "What may " + p.name + " see?" }),
-        !hasAccess(grant || {}) ? el("p", { cls: "muted", text: "Tick what it may see. You can change this later." }) : null,
+        !hasAccess(grant || {}) ? el("p", { cls: "muted", text: "Select what it may see. You can change this later." }) : null,
         el("div", { cls: "btn-row" }, ...access.fields)) : null,
       check ? el("label", { cls: "check-inline" }, check, " Let " + p.name + " use AIKB without asking each time") : null,
       check ? el("p", { cls: "muted", text: permissionScope }) : null,
@@ -4889,6 +5214,18 @@
     if (harnessTrouble) card.appendChild(el("div", { cls: "banner warn", text: harnessTrouble }));
     const here = harnesses.filter(h => h.state !== "not_found");
     const asking = here.filter(h => h.state === "connected" && h.permission && h.permission.state === "off");
+    const old = here.filter(h => h.old_search), oldApps = new Intl.ListFormat("en").format(old.map(h => h.name));
+    if (old.length > 1) card.appendChild(el("div", { cls: "banner warn", id: "old-search-all" },
+      el("span", { text: "The search of AIKB 1.x is still connected in " + oldApps + ". It no longer answers there." }),
+      el("button", { cls: "btn sm", type: "button", on: () => harnessDo(async () => {
+        const left = [];
+        for (const h of old) {
+          const res = await recordApi().harness_remove_old(h.id, h.old_search, harnessPlace || null).catch(() => ({}));
+          if (res.status !== "ok") left.push(res.message || h.name + " did not change.");
+        }
+        return left.length ? { status: "ok", partial: true, message: left.join(" ") }
+          : { status: "ok", message: "Removed the 1.x search from " + oldApps + ". Restart them." };
+      }) }, "Remove it from all of them")));
     if (asking.length > 1) card.appendChild(el("div", { cls: "btn-row" }, el("button", {
       cls: "btn sm", type: "button",
       on: () => harnessDo(() => recordApi().harness_permission(
@@ -4948,10 +5285,13 @@
     if (navigation !== navigationVersion || view !== "bot") return;
     const bad = [list, app].find(r => r && r.status !== "ok");
     if (bad) return showToast(bad.message, "err");
+    const again = told && told.now === id;  // after saving: keep the place, and the keyboard near it
+    const top = again ? mainEl.querySelector(".body").scrollTop : 0;
     told = { ...list, now: id, app };
     draw();
-    const tab = document.querySelector('.told-tabs [aria-selected="true"]');
-    if (tab) tab.focus();
+    mainEl.querySelector(".body").scrollTop = top;
+    const next = (again && $("told-words")) || document.querySelector('.told-tabs [aria-selected="true"]');
+    if (next) next.focus({ preventScroll: next.id === "told-words" });
   }
 
   function toldWords(which, saved, label, hint, needsSave) {
@@ -5045,10 +5385,10 @@
       el("div", { cls: "top" },
         el("button", { cls: "btn sm", id: "told-back", type: "button", on: () => { told = null; draw(); $("told-open").focus(); } }, "Back"),
         el("h1", { text: "What your assistants are told" })),
-      el("div", { cls: "page told" },
+      el("div", { cls: "body" }, el("div", { cls: "page told" },
         el("p", { cls: "muted", text: "Each one gets a little at a time, so your chats stay short." }),
         el("div", { cls: "told-tabs", role: "tablist", "aria-label": "Assistant" }, tab("", "All assistants"), ...told.apps.map(a => tab(a.id, a.name))),
-        ...(told.app ? toldApp() : toldAll()))
+        ...(told.app ? toldApp() : toldAll())))
     ];
   }
 
@@ -5485,7 +5825,7 @@
     const PROBLEMS = { secret: "may contain a password or key", large: "too large to check for passwords" };
     const boxes = [];
     const row = (one) => {
-      const box = el("input", { type: "checkbox", checked: one.kind === "note" && !one.problem, disabled: Boolean(one.problem && res.refuse) });
+      const box = el("input", { type: "checkbox", checked: !res.first && one.kind === "note" && !one.problem, disabled: Boolean(one.problem && res.refuse) });
       boxes.push([box, one]);
       return el("label", { cls: "note-row" }, box, el("span", { cls: "note-path", text: one.path }),
         el("span", { cls: "muted", text: CHANGES[one.change] }),
@@ -5508,13 +5848,17 @@
         out.textContent = done.message;
         out.classList.add("bad");
       } });
+      const all = (on) => { for (const [box, one] of boxes) box.checked = on && !box.disabled && one.kind === "note" && !one.problem; count(); };
       const count = () => {
         const n = boxes.filter(([box]) => box.checked).length;
         save.textContent = n ? "Save " + n + (n === 1 ? " file" : " files") + " and sync" : "Sync without these";
       };
       fill(place, el("div", { cls: "notes-ask", role: "group", "aria-label": "Your changed notes" },
         el("h3", { text: notes.length ? "Sync your changed notes too?" : "Sync your changed files too?" }),
-        el("p", { cls: "muted", text: "The files you tick are saved and go to your repository, and from there to your other computers. The rest stay only here." }),
+        res.first ? el("p", { cls: "banner warn", text: (res.files.length + res.more).toLocaleString() + " files were changed or added since the last save. Some may have waited here since before AIKB 2.0, so nothing is selected yet." }) : null,
+        el("p", { cls: "muted", text: "The files you select are saved and go to your repository, and from there to your other computers. The rest stay only here." }),
+        notes.length > 1 ? el("div", { cls: "btn-row" }, el("span", { cls: "muted", text: notes.length + " notes" }),
+          el("button", { cls: "btn sm", type: "button", on: () => all(true) }, "Select all notes"), el("button", { cls: "btn sm", type: "button", on: () => all(false) }, "Clear all")) : null,
         el("div", { cls: "note-list" }, ...notes.map(row)),
         others.length ? el("details", { cls: "card-details", open: !notes.length }, el("summary", { text: others.length + (others.length === 1 ? " other file" : " other files") }),
           el("div", { cls: "details-body note-list" }, ...others.map(row))) : null,
@@ -5953,6 +6297,203 @@
     );
 
     return [top, el("div", { cls: "body" }, page)];
+  }
+
+  const feedbackScreens = {
+    mem: "Memories", note: "Notes", inbox: "Inbox", msg: "Messages", meld: "Mind Meld",
+    past: "History", bot: "Assistants", sync: "Sync and backup", set: "Settings", help: "Help and support",
+  };
+  const feedbackDraft = { text: "", kind: "problem", where: "" };
+  const feedbackSelected = new Set();
+  let feedbackNotes = [], feedbackError = "", feedbackTurn = 0, feedbackEditing = false;
+  let feedbackEdit = null, feedbackReview = null;
+
+  function setFeedbackList(res) {
+    const error = res.status === "ok" ? "" : res.message;
+    const changed = error !== feedbackError ||
+      (res.notes && JSON.stringify(res.notes) !== JSON.stringify(feedbackNotes));
+    feedbackError = error;
+    if (res.notes) {
+      feedbackNotes = res.notes;
+      const ids = new Set(res.notes.map(note => note.id));
+      for (const id of feedbackSelected) if (!ids.has(id)) feedbackSelected.delete(id);
+    }
+    return changed;
+  }
+
+  async function loadFeedback() {
+    if (feedbackEditing || (view === "feedback" && !calm())) return;
+    const turn = ++feedbackTurn;
+    const res = await recordApi()?.feedback_list?.().catch(() => null);
+    if (!res || turn !== feedbackTurn || (view === "feedback" && !calm())) return;
+    if (setFeedbackList(res)) {
+      if (view === "feedback") keepPlace(drawInPlace);
+      else drawMenuInPlace();
+    }
+  }
+
+  async function feedbackAction(work, done, reload = false, focus) {
+    if (busy) return;
+    const navigation = navigationVersion;
+    startAction();
+    feedbackEditing = true;
+    feedbackTurn++;
+    try {
+      const res = await work();
+      if (res.status !== "ok") { showToast(res.message, "err"); return; }
+      done(res);
+      if (reload) setFeedbackList(await recordApi().feedback_list());
+      if (view === "feedback" && navigation === navigationVersion) {
+        keepPlace(() => {
+          if (focus) draw(focus);
+          else if (mainEl.contains(document.activeElement) &&
+            /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) drawAroundCursor();
+          else drawInPlace();
+        });
+      } else drawMenuInPlace();
+    } catch (_) {
+      showToast("AIKB could not use the feedback list.", "err");
+    } finally {
+      feedbackEditing = false;
+      release();
+    }
+  }
+
+  function feedbackForm(draft, original) {
+    const box = el("textarea", { cls: "field-input feedback-box", rows: 4, placeholder: original ? null : "e.g. I could not find where to change a scope", id: original ? "feedback-edit" : "feedback-text",
+      "aria-label": original ? "Edit feedback" : "Feedback text", "data-focus": original ? "feedback-edit" : "feedback-text" });
+    const kind = el("select", { cls: "field-select", "aria-label": "Feedback type" }, el("option", { value: "problem" }, "Problem"),
+      el("option", { value: "idea" }, "Idea"));
+    box.value = draft.text;
+    kind.value = draft.kind;
+    box.addEventListener("input", () => { draft.text = box.value; });
+    kind.addEventListener("change", () => { draft.kind = kind.value; });
+    const about = draft.where ? el("span", {}, "About: " + draft.where, " ",
+      actionBtn("Remove", "", () => { draft.where = ""; draw(original ? "feedback-edit" : "feedback-text"); },
+        "sm", { "aria-label": "Remove screen name" })) : null;
+    return el("div", {}, box, el("div", { cls: "btn-row" }, kind, about,
+      actionBtn(original ? "Save changes" : "Add to the list", "", () => {
+        const api = recordApi(), values = [draft.text, draft.kind, draft.where];
+        feedbackAction(() => original ? api.feedback_edit(original, ...values) : api.feedback_add(...values),
+          () => {
+            if (original) feedbackEdit = null;
+            else if (draft.text === values[0]) draft.text = "";
+          }, true, original ? undefined : "feedback-text");
+      }, "go"),
+      original ? actionBtn("Cancel", "", () => { feedbackEdit = null; draw(); }) : null));
+  }
+
+  function feedbackReviewCard() {
+    const review = feedbackReview;
+    const title = el("input", { cls: "field-input", type: "text", id: "feedback-title" });
+    const box = el("textarea", { cls: "field-input feedback-box", rows: 12, id: "feedback-review", "aria-label": "Issue text",
+      "data-focus": "feedback-review" });
+    title.value = review.title;
+    box.value = review.text;
+    const revised = () => {
+      review.title = title.value;
+      review.text = box.value;
+      review.asked = false;
+      if (sent) sent.hidden = true;
+    };
+    title.addEventListener("input", revised);
+    box.addEventListener("input", revised);
+    const sent = el("div", { hidden: !review.asked },
+      el("p", { text: "Did you send it?" }),
+      el("div", { cls: "btn-row" },
+        actionBtn("Yes, take them off the list", "", () => feedbackAction(
+          () => recordApi().feedback_remove(review.notes),
+          res => {
+            feedbackReview = null;
+            feedbackSelected.clear();
+            if (res.kept_changed) showToast("A note changed and stayed on the list.", "warn");
+          }, true)),
+        actionBtn("Not yet", "", () => { review.asked = false; draw("feedback-review"); })));
+    const copied = () => {
+      review.asked = true;
+      sent.hidden = false;
+      return Promise.resolve(box.value);
+    };
+    return el("div", { cls: "card" },
+      el("h2", { text: "Review your feedback" }),
+      el("p", { text: "Anyone can read this on GitHub. Check it for anything private." }),
+      el("label", { cls: "field-label", for: "feedback-title", text: "Title" }), title,
+      el("label", { cls: "field-label", for: "feedback-review", text: "Text" }), box,
+      review.prefilled ? null : el("p", { text: "Paste the title and text into the GitHub form." }),
+      el("div", { cls: "btn-row" },
+        actionBtn("Open on GitHub", "", () => {
+          const [heading, body] = [title.value, box.value];
+          feedbackAction(() => recordApi().feedback_open_draft(review.kind, heading, body), res => {
+            review.prefilled = res.prefilled;
+            review.asked = review.title === heading && review.text === body;
+          });
+        }, "go"),
+        copyButton(copied, "Copy the text") || actionBtn("Copy the text", "", () => {
+          copied();
+          box.select();
+          showToast("Use your copy shortcut to copy the selected text.", "warn");
+        }),
+        actionBtn("Back to the list", "", () => { feedbackReview = null; draw(); })),
+      sent);
+  }
+
+  function drawFeedback() {
+    const top = el("div", { cls: "top" }, el("h1", { text: "Feedback" }));
+    if (feedbackReview) return [top, el("div", { cls: "body" },
+      el("div", { cls: "page" }, feedbackReviewCard()))];
+
+    const selected = () => feedbackNotes.filter(note => feedbackSelected.has(note.id));
+    const send = actionBtn("Send selected", "", () => {
+      const notes = selected();
+      feedbackAction(() => recordApi().feedback_draft(notes),
+        res => { feedbackReview = { ...res, notes }; }, false, "feedback-review");
+    }, "go", {}, () => feedbackSelected.size > 0);
+    const selectAll = el("input", { type: "checkbox", id: "feedback-all", disabled: !feedbackNotes.length });
+    const checks = [];
+    const updateSelection = () => {
+      selectAll.checked = Boolean(feedbackNotes.length && selected().length === feedbackNotes.length);
+      selectAll.indeterminate = !selectAll.checked && feedbackSelected.size > 0;
+      updateAvailability(send);
+    };
+    selectAll.addEventListener("change", () => {
+      feedbackSelected.clear();
+      for (const [note, check] of checks) {
+        check.checked = selectAll.checked;
+        if (check.checked) feedbackSelected.add(note.id);
+      }
+      updateSelection();
+    });
+    const rows = feedbackNotes.map((note, i) => {
+      const check = el("input", { type: "checkbox", "aria-label": "Select note " + (i + 1) });
+      check.checked = feedbackSelected.has(note.id);
+      check.addEventListener("change", () => {
+        if (check.checked) feedbackSelected.add(note.id);
+        else feedbackSelected.delete(note.id);
+        updateSelection();
+      });
+      checks.push([note, check]);
+      return el("div", { cls: "card feedback-item" },
+        el("div", { cls: "btn-row" }, check,
+          el("span", { text: (note.kind === "problem" ? "Problem" : "Idea") + " · " +
+            (note.by ? assistantName(note.by) : "You") + (note.where ? " · " + note.where : "") }),
+          el("span", { cls: "grow" }),
+          actionBtn("Edit", "", () => { feedbackEdit = { original: note, draft: { ...note } }; draw("feedback-edit"); }, "sm"),
+          actionBtn("Remove", "", () => feedbackAction(() => recordApi().feedback_remove([note]), res => {
+            if (res.kept_changed) showToast("This note changed and stayed on the list.", "warn");
+            if (feedbackEdit?.original.id === note.id) feedbackEdit = null;
+          }, true), "sm")),
+        feedbackEdit?.original.id === note.id ? feedbackForm(feedbackEdit.draft, feedbackEdit.original) :
+          el("div", { cls: "feedback-note", text: note.text }));
+    });
+    updateSelection();
+    const list = el("div", {}, el("h2", { text: "Feedback list" }),
+      feedbackError ? el("p", { role: "status", text: feedbackError }) : null,
+      feedbackNotes.length ? el("div", { cls: "btn-row" }, el("label", {}, selectAll, " Select all"), send) :
+        el("p", { text: "No feedback notes yet." }), ...rows);
+    return [top, el("div", { cls: "body" },
+      el("div", { cls: "page" }, el("div", { cls: "card" },
+        el("p", { cls: "muted", text: "Write down what bothers you or what you miss, when you notice it. You can also tell a connected assistant, and it adds that to this list. The list stays on this computer until you send something." }),
+        feedbackForm(feedbackDraft)), list))];
   }
 
   // --------------------------------------------------------------------------
@@ -7178,6 +7719,7 @@
     else if (view === "bot") nodes = told ? drawTold() : drawAssistants();
     else if (view === "sync") nodes = drawSync();
     else if (view === "set") nodes = drawSettings();
+    else if (view === "feedback") nodes = drawFeedback();
     else nodes = drawHelp();
     const restore = !focusTarget && view === "bot" && !told ? assistantFocus() : null;
     const [top, ...contents] = nodes;
@@ -7211,7 +7753,8 @@
   window.addEventListener("focus", () => {
     if (view === "msg" && !composingMsg && !busy) loadMessagesView(false);
     if (view === "meld" && !busy) loadMeld();
-    if (view === "note" && !openNote && noteList.next == null && !noteGuides) loadNotes(false);  // back from a text editor, perhaps
+    if (view === "note" && calm()) loadNotesQuietly();  // back from a text editor, perhaps
+    catchUp();
     if (view === "mem" && !busy) lookAtFiles();  // back from a text editor, perhaps
   });
 
@@ -7386,7 +7929,8 @@
   // Boot on pywebviewready
   window.addEventListener("pywebviewready", async () => {
     try {
-      await Promise.all([refreshOverview(false), loadRestart()]);
+      seenMark = (await recordApi().whats_new().catch(() => null))?.mark;
+      await Promise.all([refreshOverview(false), loadRestart(), loadFeedback()]);
       // Open on Inbox when something waits, on Notes when that is all there is, as after an upgrade, else on Memories
       const waits = (records.inbox || []).length > 0;
       if (!waits && !(records.memories || []).length && !records.first_steps) await loadNotes(false);
@@ -7400,6 +7944,7 @@
       setInterval(lookForUpdate, 3600000);  // AIKB stays open for days; most of these reach nobody
       watchModel();
       watchAssistants();
+      setTimeout(watchNews, 3000);
     } finally {
       window.__aikbPreviewReady = true;
     }

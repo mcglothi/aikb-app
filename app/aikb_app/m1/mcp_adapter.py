@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from aikb_app.m1.screening import ALLOWED_DOMAINS
-from aikb_app import agent_messages, first_steps, inbox, legacy_markdown, meld, memory_store, note_dates, note_memories, platform_dirs, semantic
+from aikb_app import agent_messages, feedback, first_steps, inbox, legacy_markdown, meld, memory_store, note_dates, note_memories, platform_dirs, semantic
 from aikb_app.m1.service import AikbM1Service
 
 # Since 2026-07-28 every request names its version and there is no handshake. Older clients open with `initialize`.
@@ -597,7 +597,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 _ALLOWED_ARGS: dict[str, set[str]] = {
-    spec["name"]: set(spec["inputSchema"]["properties"].keys()) for spec in TOOL_SPECS + agent_messages.TOOLS + meld.TOOLS + note_memories.TOOLS
+    spec["name"]: set(spec["inputSchema"]["properties"].keys()) for spec in TOOL_SPECS + agent_messages.TOOLS + meld.TOOLS + note_memories.TOOLS + feedback.TOOLS
 }
 
 
@@ -710,7 +710,7 @@ class StdioMcpServer:
 
         if method == "tools/list":
             self._listed = self._tools_listed is not None
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_SPECS + agent_messages.tools(self.adapter.service, self.adapter.bound_assistant) + meld.tools(self.adapter.service, self.adapter.bound_assistant) + (note_memories.TOOLS if memory_store.is_format3(self.adapter.workspace_dir) else [])}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_SPECS + agent_messages.tools(self.adapter.service, self.adapter.bound_assistant) + meld.tools(self.adapter.service, self.adapter.bound_assistant) + (note_memories.TOOLS + feedback.TOOLS if memory_store.is_format3(self.adapter.workspace_dir) else [])}}
 
         if method == "tools/call":
             if not isinstance(params, dict) or not isinstance(params.get("name"), str):
@@ -801,6 +801,8 @@ class StdioMcpServer:
                 text, is_err = agent_messages.Mailbox(self.adapter.service, self.adapter.bound_assistant).call(tool_name, raw_args)
             elif tool_name in meld.NAMES:
                 text, is_err = self.meld_session.call(tool_name, raw_args)
+            elif tool_name == feedback.TOOL:
+                text, is_err = feedback.call(self.adapter.bound_assistant, raw_args)
             elif tool_name in note_memories.NAMES:
                 text, is_err = note_memories.call(self.adapter.service, self.adapter.bound_assistant, tool_name, raw_args)
             elif tool_name == "aikb_access_status":

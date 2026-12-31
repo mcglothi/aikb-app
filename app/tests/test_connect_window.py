@@ -131,6 +131,25 @@ class Connect(Base):
         self.click("Cancel")
         self.until("!document.querySelector('.notes-ask')")
 
+    def test_many_old_files_at_the_first_sync_are_not_selected(self):
+        self.repository("kb")
+        self.click("Connect to GitHub")
+        self.see("Creates me/aikb")
+        self.fill("connect-url", "https://github.com/me/kb")
+        self.click("Connect")
+        self.see("Your repository")
+        for n in range(12):
+            (self.a / f"plan {n}.md").write_text("waited here")
+        self.click("Sync now")
+        self.see("12 files were changed or added")
+        self.see("Sync without these")
+        self.click("Select all notes")
+        self.see("Save 12 files and sync")
+        self.picture("connect-many")
+        self.click("Clear all")
+        self.see("Sync without these")
+        self.click("Cancel")
+
     def test_the_question_survives_another_screen(self):
         self.repository("kb")
         self.click("Connect to GitHub")

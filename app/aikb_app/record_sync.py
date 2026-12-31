@@ -31,11 +31,11 @@ ROUNDS = 4  # another device may push between our fetch and our push
 WORDS = {
     "synced": "Everything is up to date.",
     "upload_blocked": "Nothing was uploaded, because AIKB could not confirm that your repository is private. Your memories are safe on this computer.",
-    "ready_to_push": "Your changes are ready. To upload them, tick the box above, then sync again.",
+    "ready_to_push": "Your changes are ready. To upload them, check the box above, then sync again.",
     "push_failed": "Your repository did not accept the upload. Your memories are safe on this computer. Check that your sign-in may change that repository, then sync again.",
     "push_race": "Your other computers keep sending changes. Sync again in a moment.",
     "offline": "Your repository cannot be reached. Your memories are safe on this computer. Check your connection and sign-in, then sync again.",
-    "finish_notes": "Some notes have changes that are only on this computer, and the sync would replace them. Sync again with uploading on and tick them, so they are saved first. A file that is not in that list has to be committed in Git. Your versions are as you left them.",
+    "finish_notes": "Some notes have changes that are only on this computer, and the sync would replace them. Sync again with uploading on and select them, so they are saved first. A file that is not in that list has to be committed in Git. Your versions are as you left them.",
     "notes_conflict": "The same file was changed on two computers. Nothing is lost: your version is here, and the other one is in your repository.",
     "secret_note": "A file may contain a password or key, and your settings refuse those. Leave it out, or change this under Settings.",
     "too_large": "One of these files is larger than 95 MB, which GitHub does not accept. Leave it out, or move it out of this folder.",

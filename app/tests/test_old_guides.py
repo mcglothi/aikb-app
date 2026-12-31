@@ -574,6 +574,22 @@ class Window(Browser):
         self.until("Boolean(document.getElementById('guides-apply'))")
         self.assertEqual({f: f.read_bytes() for f in before}, before)
 
+    def test_one_button_removes_the_1x_search_from_every_app(self):
+        self.write("claude-desktop", json.dumps({"mcpServers": OldSearch.server(self)}))
+        old = {name: {"type": "local", "command": [one["command"], *one["args"]]} for name, one in OldSearch.server(self).items()}
+        self.write("opencode", json.dumps({"mcp": old}))
+        back = Aikb2PreviewBackend(self.aikb, self.home.parent / "staging", self.home.parent / "state")
+        self.addCleanup(lambda: back.m1.note_warmup.close())
+        back.computer = hs.Computer(self.home)
+        self.browse(Aikb2JsBridge(back), "window.html")
+        self.until("Boolean(window.__aikbPreviewReady && document.querySelector('#menu button.mi'))")
+        self.cdp.eval("[...document.querySelectorAll('#menu button.mi')].find(b => b.textContent.includes('Assistants')).click()")
+        self.until("document.getElementById('old-search-all')?.textContent.includes('Claude Desktop') && document.getElementById('old-search-all').textContent.includes('OpenCode')")
+        self.picture("old-search-all")
+        self.click("Remove it from all of them")
+        self.until("Boolean(document.getElementById('harnesses')) && !document.getElementById('old-search-all') && !document.querySelector('.old-search')")
+        self.assertEqual([h["id"] for h in back.harness_list()["harnesses"] if h["old_search"]], [])
+
     def test_the_person_sees_every_line_first(self):
         self.put(self.aikb / "_agents/shared/core-min.md", CORE)
         self.put(self.aikb / "AGENTS.md", CORE + "- Read `_index.md` first.\n")

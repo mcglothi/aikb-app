@@ -74,6 +74,7 @@ HARNESSES = (
             add=("mcp", "add", NAME, "--"), remove=("mcp", "remove", NAME), checked="1.10.0, 2026-12-22", guide=".pi/agent/AGENTS.md",
             quirks=("Opens with the older initialize handshake.",)),
     Harness("claude-desktop", "Claude Desktop", "{config}/Claude/claude_desktop_config.json", edit=True,
+            note="Claude Code inside the Claude desktop app may use this connection instead of its own. Give both the same access.",
             quirks=("Has no command to add a server. We checked the file's shape, not that the app loads it.",)),
     Harness("gemini-cli", "Gemini CLI", ".gemini/settings.json", program="gemini",
             add=("mcp", "add", "--scope", "user", NAME), remove=("mcp", "remove", "--scope", "user", NAME),

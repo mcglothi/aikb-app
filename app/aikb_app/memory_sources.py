@@ -68,6 +68,8 @@ class Reader:
         if not digests:
             return None, False
         revision = digests[0] if section is None else digests[1].get(section)
+        if section is not None and revision != source.get("revision") and digests[3].get(section) == source.get("revision"):
+            revision = source["revision"]
         visible = bool(sections)
         return revision, visible
 

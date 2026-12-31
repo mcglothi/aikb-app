@@ -775,7 +775,7 @@ def _grants_now(plan):
         return ""
 
 
-def _save_parts(store, records, expected, guard):
+def _save_parts(store, records, expected, guard, *, step=lambda phase: None):
     """Several files for one edit. After a crash or a full disk the next start finishes the rest."""
     prepared = store.local / f"prepared-{records[0]['nonce']}.json"
 
@@ -785,7 +785,7 @@ def _save_parts(store, records, expected, guard):
         plan["grants"] = _grants_now(plan)
         _atomic_write(prepared, json.dumps(plan, ensure_ascii=False).encode("utf-8"))
     try:
-        revisions = store.save_edits(records, expected, ready)
+        revisions = store.save_edits(records, expected, ready, step=step)
     except Exception:
         with suppress(OSError):
             if not any(_is_here(store, record) for record in records):

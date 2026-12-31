@@ -76,7 +76,8 @@ function recordConfirm(title, text, label) {
     const closed = () => {
       if (dialog.open) return;  // the late "close" of the question before this one
       recordAnswered();
-      previous?.focus();
+      // The page may have been drawn again behind the question
+      (previous?.isConnected || !previous?.id ? previous : document.getElementById(previous.id))?.focus();
     };
     recordAnswered = () => {
       recordAnswered = null;

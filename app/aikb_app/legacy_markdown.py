@@ -174,12 +174,39 @@ def _project(relative: Path, domain: str) -> str | None:
     return None
 
 
-def _section_rows(file: Path, text: str):
-    """Keep empty headings and count each occurrence within its full heading path."""
+_FENCE = re.compile(r" {0,3}(?:(`{3,})[^`\n]*|(~{3,}).*)$")
+_HEADING = re.compile(r"^(#{1,6})[^\S\n]+(.+)$")
+
+
+def _code_lines(lines: list[str]) -> set[int]:
+    """The lines inside fenced code blocks. A block that is never closed is no block: it would swallow every heading after it."""
+    fences = [(i, (match[1] or match[2]), not line.strip().strip("`~")) for i, line in enumerate(lines)
+              if (match := _FENCE.match(line.rstrip("\n")))]
+    inside, at, never = set(), 0, {}
+    while at < len(fences):
+        start, mark, _ = fences[at]
+        end = None if len(mark) >= never.get(mark[0], len(mark) + 1) else next(
+            (n for n in range(at + 1, len(fences)) if fences[n][2] and fences[n][1][0] == mark[0] and len(fences[n][1]) >= len(mark)), None)
+        if end is None:
+            never[mark[0]] = min(len(mark), never.get(mark[0], len(mark)))
+            at += 1
+        else:
+            inside.update(range(start, fences[end][0] + 1))
+            at = end + 1
+    return inside
+
+
+def _section_rows(file: Path, text: str, *, fences: bool = True):
+    """Keep empty headings and count each occurrence within its full heading path.
+
+    A "# comment" in a fenced code block is no heading. Up to rc.7 it was: fences=False reads a note that way.
+    """
     heading, leading, locator = file.stem, True, "[1]"
     stack, counts, lines = [], {}, []
-    for line in text.splitlines(keepends=True):
-        match = re.match(r"^(#{1,6})[^\S\n]+(.+)$", line.rstrip("\n"))
+    every = text.splitlines(keepends=True)
+    code = _code_lines(every) if fences else ()
+    for number, line in enumerate(every):
+        match = None if number in code else _HEADING.match(line.rstrip("\n"))
         if match:
             if lines or not leading:
                 yield heading, "".join(lines), leading, locator
@@ -289,8 +316,15 @@ def _safe_sections(root: Path, file: Path, blocked: Callable[[str], bool], *, pr
             sections.append((heading, visible, selector, locator))
     size = sum(sum(map(len, row)) for row in sections)
     if provenance:
+        # A memory saved up to rc.7 can point to a section as it was read then.
+        if any(line.lstrip(" ").startswith(("```", "~~~")) for line in text.splitlines()):
+            earlier = {locator: _digest(body.encode("utf-8")) for _, body, _, locator in _section_rows(file, text, fences=False)}
+            earlier = {locator: digest for locator, digest in earlier.items() if revisions.get(locator) != digest}
+        else:
+            earlier = {}
+        size += sum(len(locator) + len(digest) for locator, digest in earlier.items())
         size += sum(len(locator) + len(digest) for locator, digest in revisions.items())
-    return size, (sections, (_digest(raw), revisions, _digest(text.encode("utf-8"))) if provenance else None)
+    return size, (sections, (_digest(raw), revisions, _digest(text.encode("utf-8")), earlier) if provenance else None)
 
 
 def _reader() -> note_cache.Reader:

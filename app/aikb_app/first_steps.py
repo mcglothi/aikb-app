@@ -9,8 +9,10 @@ import time
 import uuid
 from contextlib import suppress
 from datetime import datetime, timezone
+from pathlib import Path
 
 from aikb_app import memory_store, platform_dirs
+from aikb_app.storage import ledger
 
 QUIET = 60  # seconds in which the same news is not written again
 
@@ -84,6 +86,21 @@ class FirstStepsOwner:
         except OSError:
             return {"status": "error", "message": "AIKB could not remember that. Try again."}
         return {"status": "ok"}
+
+    def whats_new(self):
+        """A mark that changes when an assistant or a sync saved or suggested something. Cheap: the window asks every few seconds."""
+        try:
+            local = memory_store.local_dir(self.workspace_dir)
+        except (OSError, ValueError, memory_store.Unavailable):
+            return {"status": "error"}
+        mark = []
+        for path in (Path(self.workspace_dir) / ledger.DIR, local / "inbox", local / "note-memories.json"):
+            try:
+                info = path.stat()
+                mark.append([info.st_mtime_ns, info.st_size])
+            except OSError:
+                mark.append(None)
+        return {"status": "ok", "mark": json.dumps(mark)}
 
     def assistants_used(self):
         return {"status": "ok", "used": last_used(self.workspace_dir)}

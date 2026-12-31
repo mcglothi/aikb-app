@@ -1311,7 +1311,7 @@ body.slim #menu:not(.open) .mi-tag { display: none; }
 .steps li.now .step-title { font-weight: 600; }
 .steps li p { margin: 4px 0 8px; }
 .step-mark { position: absolute; left: 0; top: 1px; width: 17px; height: 17px; line-height: 16px; text-align: center; font-size: 11px; border: 1px solid currentColor; border-radius: 50%; }
-.card .btn-row + .card-details { margin-top: var(--space-4); }
+.card .btn-row + .card-details, .steps .btn-row + .card-details { margin-top: var(--space-4); }
 
 /* Messages (_runtime/im/) */
 .msg-body-wrap {
@@ -1810,3 +1810,44 @@ button.list-section-head:hover { background: var(--line-strong); }
   gap: var(--space-2);
   margin-block: var(--space-3);
 }
+
+#note-review-all { max-width: var(--panel-max-w); }
+.note-review-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--line);
+}
+.note-review-bar h2, .note-review-group h3 { margin: 0; }
+.note-review-bar .btn-row { flex-wrap: wrap; }
+.note-review-group {
+  border-top: 1px solid var(--line);
+  padding-block: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.note-review-group h3 button { text-align: left; white-space: normal; }
+.note-review-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--space-2);
+  padding-block: var(--space-1);
+}
+.note-review-row p, .note-review-edit { grid-column: 1 / -1; margin: 0; }
+.note-review-row p:empty, .note-review-edit:empty { display: none; }
+.note-review-row > .note-review-text { display: flex; align-items: start; gap: var(--space-2); margin: 0; }
+#note-review-all-title:focus-visible { outline: 0; }
+.note-review-group > .check-inline { margin-block: var(--space-2) 0; }
+.note-review-text small { display: block; }
+.note-review-edit { display: grid; gap: var(--space-2); }
+.note-review-row :focus { scroll-margin-top: 11rem; }
+
+.feedback-note { white-space: pre-wrap; overflow-wrap: anywhere; }
+.feedback-box { display: block; width: 100%; min-height: 6.5rem; resize: vertical; line-height: 1.5; }
+.feedback-item .btn-row, .feedback-item + .feedback-item { margin-top: var(--space-2); }
+.feedback-item .btn-row { margin: 0 0 var(--space-2); align-items: center; }
+.feedback-item .btn { margin: 0; }
+.feedback-item .grow { flex: 1; }
+.feedback-box + .btn-row .field-select { width: auto; }

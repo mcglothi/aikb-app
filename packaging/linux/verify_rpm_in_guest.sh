@@ -15,7 +15,7 @@ is "all files as packaged" rpm -V aikb
 tar -xzf "$T" 2>/dev/null || { rm -rf AIKB; python3 -m tarfile -e "$T" .; }  # GNU tar fails in the emulated guest
 is "the app is the one from the download" bash -c 'diff -r AIKB/_internal /opt/aikb/_internal && cmp AIKB/AIKB /opt/aikb/AIKB'
 if grep -q '^Exec=/usr/bin/aikb$' /usr/share/applications/aikb.desktop && [[ -f /usr/share/icons/hicolor/256x256/apps/aikb.png ]]; then ok "app menu entry and icon"; else bad "app menu entry and icon"; fi
-v=$(aikb --version 2>&1); if grep -q '"2.0.0-rc.7"' <<<"$v"; then ok "version"; else bad version "$v"; fi
+v=$(aikb --version 2>&1); if grep -q '"2.0.0-rc.8"' <<<"$v"; then ok "version"; else bad version "$v"; fi
 
 mkdir "My AIKB"; echo "- keep me" > "My AIKB/notes.md"
 r=$($X aikb --workspace "$HOME/My AIKB" --measure-ready 2>&1 | tail -1)

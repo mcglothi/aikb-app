@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -589,17 +589,20 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
                 length = int(self.headers["Content-Length"])
                 req = json.loads(self.rfile.read(length))
                 method = req["method"]
-                if method == "search_model_status":
-                    result = {"status": "unavailable", "message": "Disabled in test."}
-                elif method in cls.demo_updates.methods:
-                    result = cls.demo_updates.answer(method)
-                elif method in window_demo.METHODS:
-                    result = getattr(bridge, method)(*req["args"])
-                else:
-                    result = {"status": "error", "message": "Unavailable."}
+                with one_call:
+                    if method == "search_model_status":
+                        result = {"status": "unavailable", "message": "Disabled in test."}
+                    elif method in cls.demo_updates.methods:
+                        result = cls.demo_updates.answer(method)
+                    elif method in window_demo.METHODS:
+                        result = getattr(bridge, method)(*req["args"])
+                    else:
+                        result = {"status": "error", "message": "Unavailable."}
                 self.send_content(json.dumps(result).encode("utf-8"), "application/json")
 
-        cls.server = HTTPServer(("127.0.0.1", 0), Handler)
+        # A browser opens connections ahead of need: with one thread, an idle one would block every answer.
+        one_call = threading.Lock()
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         cls.port = cls.server.server_port
         cls.server_thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.server_thread.start()
@@ -654,6 +657,12 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
                 return val
             time.sleep(0.05)
         raise AssertionError(f"Timed out waiting for {desc or expr}")
+
+    @classmethod
+    def _press_edit(cls):
+        """Edit does nothing while the window is still busy with the step before."""
+        cls._wait_for("Boolean(document.querySelector('[data-focus=edit]:not(:disabled)'))", desc="Edit to be free")
+        cls.cdp.eval("document.querySelector('[data-focus=edit]').click()")
 
     @classmethod
     def _wait_ready(cls):
@@ -1065,7 +1074,9 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
             })()""")
             self._press_bulk(".row-menu button", "Turn into memories")
             self._wait_for("Boolean(document.querySelector('#note-conversion')) && document.querySelector('#note-conversion').textContent.includes('1 note waiting')")
-            self.assertTrue(ev("document.querySelector('#note-conversion').textContent.includes('provider will see')"))
+            self.assertTrue(ev("document.querySelector('#note-conversion').textContent.includes('will see the text of the notes')"))
+            self.assertIn("Copy the prompt", ev("document.querySelector('#note-conversion').textContent"))
+            self.assertRegex(ev("document.querySelectorAll('#note-conversion li')[1].textContent"), "Use .*Codex.* It needs access")
             state = note_memories._state(memory_store._store(self.ws))
             note = note_memories.next_note(self.backend.m1, "codex", state["request"])
             section = note["sections"][0]["section"]
@@ -1091,7 +1102,7 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
                 checks[1].click();
             })()""")
             ev("document.querySelectorAll('#note-review input[type=checkbox]').forEach(box => box.click())")
-            self.assertTrue(ev("[...document.querySelectorAll('#note-review button')].find(b => b.textContent === 'Save the ticked ones').disabled"))
+            self.assertTrue(ev("[...document.querySelectorAll('#note-review button')].find(b => b.textContent === 'Save selected').disabled"))
             ev("document.querySelectorAll('#note-review input[type=checkbox]').forEach(box => box.click())")
             self._press_bulk("#note-review button", "Back to notes")  # what was typed is still there afterwards
             self._wait_for("document.activeElement?.dataset.focus === 'review-next'")
@@ -1102,14 +1113,14 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
                 pywebview.api.note_memory_decide = () => new Promise(done => {
                     window.finishNoteSave = () => done({status: 'error', message: 'Try again'});
                 });
-                window.noteSave = [...document.querySelectorAll('#note-review button')].find(b => b.textContent === 'Save the ticked ones');
+                window.noteSave = [...document.querySelectorAll('#note-review button')].find(b => b.textContent === 'Save selected');
                 window.noteSave.focus();
             })()""")
-            self._press_bulk("#note-review button", "Save the ticked ones")
+            self._press_bulk("#note-review button", "Save selected")
             self._wait_for("Boolean(window.finishNoteSave) && window.noteSave.disabled")
             ev("(window.finishNoteSave(), delete pywebview.api.note_memory_decide)")
             self._wait_for("!window.noteSave.disabled && document.activeElement === window.noteSave")
-            self._press_bulk("#note-review button", "Save the ticked ones")
+            self._press_bulk("#note-review button", "Save selected")
             self._wait_for("!document.getElementById('note-review') && ![...document.querySelectorAll('.note-folder-group .row')].some(row => row.textContent.includes('browser-conversion.md'))")
             self._wait_for("Boolean(document.querySelector('#toast button')) && document.querySelector('#toast').textContent.includes('2 memories saved')")
             self._press_bulk("#toast button")
@@ -1126,6 +1137,130 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
                 if memory.get("source", {}).get("note") == path and not memory["deleted"]:
                     self.bridge.record_delete(memory["memory"], memory["tips"])
             self.bridge.set_window_preference("notes-fold", prior_fold)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc8_empty_notes_hidden_values_and_the_count_in_the_menu(self):
+        from aikb_app import memory_store, note_memories
+        ev = self.cdp.eval
+        names = ["rc8-a-empty.md", "rc8-b-login.md", "rc8-c-good.md"]
+        paths, files = ["work/" + n for n in names], [self.ws / "work" / n for n in names]
+        grants = self.backend.m1.grants_path
+        prior_grants, prior_paused = grants.read_bytes(), self.backend.m1._read_meta().get("capture_paused", False)
+        store = memory_store._store(self.ws)
+        prior_queue = note_memories._state(store)
+        menu = "document.querySelector('[data-menu-view=note]').textContent"
+        try:
+            self.backend.set_assistant_access("codex", "read-write", ["work"])
+            self.backend.set_capture_paused(False)
+            for file, text in zip(files, ("Nothing here.", "| password |\n|---|\n| Hunter2!x |", "Labels are blue.")):
+                file.write_text("# Fixture\n" + text + "\n", encoding="utf-8")
+            self.assertEqual(self.bridge.note_memory_queue(paths)["count"], 3)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Notes")
+            self._wait_for("document.querySelector('#note-conversion')?.textContent.includes('One of these notes has text that looks like a password')")
+            if os.environ.get("AIKB_TEST_PICTURES"):
+                Path(os.environ["AIKB_TEST_PICTURES"], "notes-hidden.png").write_bytes(__import__("base64").b64decode(self.cdp.call("Page.captureScreenshot")["data"]))
+            request = note_memories._state(store)["request"]
+            for path in paths:
+                note = note_memories.next_note(self.backend.m1, "codex", request)
+                self.assertEqual(note["note"], path)
+                self.assertNotIn("Hunter2", str(note))
+                rows = [dict(text="Release labels are blue.", topic="release labels", section=note["sections"][0]["section"])] if path == paths[2] else []
+                self.assertFalse(note_memories.submit(self.backend.m1, "codex", note["id"], rows)[1])
+            self._wait_for(menu + ".includes('1 to review')")  # by itself, without a refresh
+            self._wait_for("document.querySelector('#notes-nothing summary')?.textContent === '2 notes had nothing to save'")
+            ev("document.querySelector('#notes-nothing').open = true")
+            if os.environ.get("AIKB_TEST_PICTURES"):
+                Path(os.environ["AIKB_TEST_PICTURES"], "notes-nothing.png").write_bytes(__import__("base64").b64decode(self.cdp.call("Page.captureScreenshot")["data"]))
+            self._press_bulk("#notes-nothing button", "Put back")
+            self._wait_for("document.querySelector('#notes-nothing summary')?.textContent === '1 note had nothing to save'")
+            self._click_menu("Memories")
+            self._wait_for(menu + ".includes('1 to review')")
+        finally:
+            grants.write_bytes(prior_grants)
+            self.backend.set_capture_paused(prior_paused)
+            note_memories._write(store, prior_queue)
+            for file in files:
+                file.unlink(missing_ok=True)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc5_review_all_note_memories_and_undo(self):
+        from aikb_app import note_memories
+
+        ev = self.cdp.eval
+        paths = ["work/browser-bulk-a.md", "work/browser-bulk-b.md"]
+        files = [self.ws / path for path in paths]
+        grants = self.backend.m1.grants_path
+        prior_grants = grants.read_bytes()
+        prior_paused = self.backend.m1._read_meta().get("capture_paused", False)
+        store = memory_store._store(self.ws)
+        prior_queue = note_memories._state(store)
+        try:
+            self.backend.set_assistant_access("codex", "read-write", ["work"])
+            self.backend.set_capture_paused(False)
+            for file in files:
+                file.write_text("# Review fixture\nCheck the release labels.\n", encoding="utf-8")
+            self.assertEqual(self.bridge.note_memory_queue(paths)["count"], 2)
+            request = note_memories._state(store)["request"]
+            for index, path in enumerate(paths):
+                note = note_memories.next_note(self.backend.m1, "codex", request)
+                self.assertEqual(note["note"], path)
+                section = note["sections"][0]["section"]
+                suggestions = [dict(text=f"Check release labels for stage {index + 1}.", topic="release labels", section=section)]
+                if index == 0:
+                    suggestions.append(dict(text="Check the build number.", topic="build numbers", section=section))
+                self.assertFalse(note_memories.submit(self.backend.m1, "codex", note["id"], suggestions)[1])
+
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Notes")
+            self._press_bulk('#note-conversion button[data-focus="review-all"]')
+            self._wait_for("document.activeElement?.dataset.focus === 'note-review-all'")
+            self._wait_for("document.querySelector('#note-review-all [role=status]')?.textContent === '3 of 3 selected'")
+            self._press_bulk("#note-review-all h3 button", paths[0])
+            self._wait_for("Boolean(document.querySelector('.note-read'))")
+            self._press_bulk(".top button[data-focus=back]")
+            self._press_bulk("#note-review-all .note-review-row button", "Edit")
+            ev("""(() => {
+                const field = document.querySelector('#note-review-all textarea');
+                field.value = 'Check labels before publishing this release.';
+                field.dispatchEvent(new Event('input', {bubbles: true}));
+                document.querySelectorAll('#note-review-all .note-review-row input[type=checkbox]')[1].click();
+            })()""")
+            self._press_bulk("#note-review-all button", "Back to notes")
+            self._press_bulk('#note-conversion button[data-focus="review-all"]')
+            self._wait_for("document.querySelector('#note-review-all textarea')?.value === 'Check labels before publishing this release.'")
+            self._wait_for("document.querySelector('#note-review-all [role=status]')?.textContent === '2 of 3 selected'")
+            self._press_bulk("#note-review-all button", "Save selected")
+            self._wait_for("document.querySelector('#toast')?.textContent.includes('2 memories saved from 2 notes.')")
+            self._wait_for("document.querySelector('#note-review-all [role=status]')?.textContent === '0 of 1 selected'")
+            self.assertIn("Check the build number.", ev("document.querySelector('#note-review-all').textContent"))
+            self._wait_for("document.activeElement?.dataset.focus === 'note-review-all'")
+            self._press_bulk("#toast button")
+            self._wait_for("Boolean(document.querySelector('#record-dialog[open]'))")
+            self._press_bulk("#record-dialog[open] button[value=confirm]", "Undo")
+            self._wait_for("document.querySelector('#toast')?.textContent.includes('Change undone.')")
+            self.assertFalse(any(m.get("source", {}).get("note") in paths and not m["deleted"]
+                                 for m in self.bridge.record_overview()["memories"]))
+            self._press_bulk("#note-review-all button", "Skip the rest")
+            self._wait_for("document.querySelector('#record-dialog[open]')?.textContent.includes('1 suggestion')")
+            self.assertIn("Your notes stay.", ev("document.querySelector('#record-dialog[open]').textContent"))
+            self._press_bulk("#record-dialog[open] button[value=confirm]", "Skip the rest")
+            self._wait_for("!document.getElementById('note-review-all')")
+            self.assertTrue(all(file.is_file() for file in files))
+        finally:
+            for file in files:
+                file.unlink(missing_ok=True)
+            for memory in self.bridge.record_overview()["memories"]:
+                if memory.get("source", {}).get("note") in paths and not memory["deleted"]:
+                    self.bridge.record_delete(memory["memory"], memory["tips"])
+            with memory_store._open(self.ws, save=True) as store:
+                note_memories._write(store, prior_queue)
+            grants.write_bytes(prior_grants)
+            self.backend.set_capture_paused(prior_paused)
             self.cdp.call("Page.reload")
             self._wait_ready()
 
@@ -1335,6 +1470,30 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
             self.cdp.call("Page.reload")
             self._wait_ready()
 
+    def test_a_late_list_leaves_the_keyboard_on_a_tick_box(self):
+        go = threading.Event()
+        real = self.bridge.record_overview
+        def late(*args):
+            go.wait(10)
+            return real(*args)
+        try:
+            self._click_menu("Help and support")
+            self.bridge.record_overview = late
+            self._click_menu("Memories")
+            self._press_bulk('[data-focus="mem-select"]')
+            self.cdp.eval("""(() => {
+                window.oldBox = document.querySelectorAll('.memory-check')[1];
+                window.oldName = oldBox.getAttribute('aria-label');
+                oldBox.focus();
+            })()""")
+            go.set()
+            self._wait_for("!window.oldBox.isConnected", timeout=8, desc="the late list")
+            self.assertTrue(self.cdp.eval("document.activeElement.matches('.memory-check') && document.activeElement.getAttribute('aria-label') === window.oldName"))
+        finally:
+            go.set()
+            del self.bridge.record_overview
+            self._press_bulk('[data-focus="mem-done"]')
+
     def test_rc5_a_step_in_the_list_does_not_draw_it_again(self):
         ev = self.cdp.eval
         for n in range(3):
@@ -1344,7 +1503,12 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
             self._wait_ready()
             self._click_menu("Memories")
             self._wait_for("document.querySelectorAll('button.row[data-at]').length >= 3")
-            ev("(() => { document.activeElement.blur(); window.firstRow = document.querySelector('button.row[data-at]'); })()")
+            self._wait_for("""(() => {  // the list that the menu asked for has arrived
+                const row = document.querySelector('button.row[data-at]');
+                if (window.firstRow !== row) { window.firstRow = row; window.firstRowAt = performance.now(); }
+                return performance.now() - window.firstRowAt > 1000;
+            })()""")
+            ev("document.activeElement.blur()")
             before = ev("Number(document.querySelector('button.row.on').dataset.at)")
             self._key("j")
             self._wait_for(f"document.querySelector('button.row.on').dataset.at === '{before + 1}'")
@@ -1530,6 +1694,28 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
             ev("document.querySelector('#record-dialog[open] button[value=cancel]')?.click()")
             self._press_bulk('[data-focus="mem-done"]')
 
+    def test_no_to_a_question_goes_back_to_the_text_box_even_if_it_was_drawn_again(self):
+        self._click_menu("Memories")
+        self._press_bulk("button.row:not(:has(.pill))")
+        self._press_bulk('[data-focus="edit"]')
+        try:
+            self._wait_for("""(() => {  // the list that the menu asked for has arrived
+                const box = document.getElementById('editor-input');
+                if (window.lastBox !== box) { window.lastBox = box; window.lastBoxAt = performance.now(); }
+                return performance.now() - window.lastBoxAt > 1000;
+            })()""")
+            self.cdp.eval("""(() => {
+                document.getElementById('editor-input').focus();
+                window.answered = recordConfirm('Sure?', '', 'Yes');
+                const old = document.getElementById('editor-input');
+                old.replaceWith(old.cloneNode(true));  // what a list that arrives late does
+            })()""")
+            self._press_bulk('#record-dialog[open] button[value=cancel]')
+            self._wait_for("document.activeElement.id === 'editor-input'", timeout=5)
+        finally:
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
     def test_rc5_back_asks_before_leaving_unsaved_text(self):
         ev = self.cdp.eval
         self._click_menu("Memories")
@@ -1669,6 +1855,58 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
             self.assertFalse(ev("Boolean(document.querySelector('.note-read'))"))
         finally:
             ev("(window.releaseNoteReply?.(), delete pywebview.api.note_read)")
+
+    def test_feedback_list_review_and_confirmation(self):
+        self._click_menu("Notes")
+        self._click_menu("Feedback")
+        self._wait_for("document.querySelector('.body').textContent.includes('About: Notes')")
+        self._type_window_field("#feedback-text", "Make notes easier to find")
+        self._click_menu("Help and support")
+        self._click_menu("Feedback")
+        self.assertEqual(self.cdp.eval("document.querySelector('#feedback-text').value"), "Make notes easier to find")
+        self._wait_for("document.querySelector('.body').textContent.includes('About: Notes')")
+
+        def click(label):
+            self._wait_for("""(() => {
+                const button = [...document.querySelectorAll('.body button')].find(b =>
+                    b.textContent.trim() === %s && !b.disabled && !b.closest('[hidden]'));
+                if (!button) return false;
+                button.click();
+                return true;
+            })()""" % json.dumps(label))
+
+        click("Add to the list")
+        self._wait_for("document.querySelector('.feedback-note')?.textContent === 'Make notes easier to find'")
+        self.assertEqual(self.cdp.eval("document.querySelector('[data-menu-view=feedback] i').textContent"), "1")
+        click("Edit")
+        self._type_window_field("#feedback-edit", "Show the note list")
+        click("Save changes")
+        self._wait_for("document.querySelector('.feedback-note')?.textContent === 'Show the note list'")
+        from aikb_app import feedback
+        feedback.add("Make the menu easier to find", "idea", by="codex")
+        self._wait_for("document.querySelector('[data-menu-view=feedback] i')?.textContent === '2'")
+        self.assertIn("Codex", self.cdp.eval("document.querySelector('.body').textContent"))
+        if os.environ.get("AIKB_TEST_PICTURES"):
+            Path(os.environ["AIKB_TEST_PICTURES"], "feedback-list.png").write_bytes(__import__("base64").b64decode(self.cdp.call("Page.captureScreenshot")["data"]))
+        self.cdp.eval("document.querySelector('#feedback-all').click()")
+        click("Send selected")
+        self._wait_for("document.querySelector('#feedback-review')?.value.includes('Show the note list')")
+        self.assertIn("Anyone can read this on GitHub. Check it for anything private.",
+                      self.cdp.eval("document.querySelector('.body').textContent"))
+        self.assertIn("2. Idea", self.cdp.eval("document.querySelector('#feedback-review').value"))
+        if os.environ.get("AIKB_TEST_PICTURES"):
+            Path(os.environ["AIKB_TEST_PICTURES"], "feedback-review.png").write_bytes(__import__("base64").b64decode(self.cdp.call("Page.captureScreenshot")["data"]))
+        self._type_window_field("#feedback-review", "Reviewed feedback")
+        with patch("aikb_app.feedback.webbrowser.open", return_value=True) as opened:
+            click("Open on GitHub")
+            self._wait_for("[...document.querySelectorAll('.body p')].some(p => p.textContent === 'Did you send it?' && !p.closest('[hidden]'))")
+            self.assertIn("happened=Reviewed+feedback", opened.call_args.args[0])
+            click("Not yet")
+            self.assertEqual(len(self.bridge.feedback_list()["notes"]), 2)
+            click("Open on GitHub")
+            click("Yes, take them off the list")
+        self._wait_for("document.querySelector('.body').textContent.includes('No feedback notes yet.')")
+        self.assertEqual(self.bridge.feedback_list()["notes"], [])
 
     def test_zz_folder_settings_from_help_and_move_preview(self):
         self._click_menu("Help and support")
@@ -2623,7 +2861,7 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         ev("document.querySelector('.top button[title=Refresh]').click()")
         self._wait_for("[...document.querySelectorAll('button.row')].some(r => r.textContent.includes('Sweep the porch'))", desc="the ordinary one")
         ev("[...document.querySelectorAll('button.row')].find(r => r.textContent.includes('Sweep the porch')).click()")
-        ev("document.querySelector('[data-focus=edit]').click()"); write("Sweep the steps")
+        self._press_edit(); write("Sweep the steps")
         self.backend.record_delete(done, memory_store.details(ws, done)["tips"])
         press("Save")
         self._wait_for(gone, desc="where the text went")
@@ -2635,7 +2873,7 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         ev("document.querySelector('.top button[title=Refresh]').click()")
         self._wait_for("[...document.querySelectorAll('button.row')].some(r => r.textContent.includes('Oil the gate'))", desc="the ordinary one")
         ev("[...document.querySelectorAll('button.row')].find(r => r.textContent.includes('Oil the gate')).click()")
-        ev("document.querySelector('[data-focus=edit]').click()"); write("Oil both gates")
+        self._press_edit(); write("Oil both gates")
         self.backend.record_delete(done, memory_store.details(ws, done)["tips"])
         press("Save")
         self._wait_for("!document.getElementById('editor-input')", desc="no longer editing a deleted memory")
@@ -2648,7 +2886,7 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         ev("document.querySelector('.top button[title=Refresh]').click()")
         self._wait_for("[...document.querySelectorAll('button.row')].some(r => r.textContent.includes('Lock the shed'))", desc="the ordinary one")
         ev("[...document.querySelectorAll('button.row')].find(r => r.textContent.includes('Lock the shed')).click()")
-        ev("document.querySelector('[data-focus=edit]').click()"); write("Lock both sheds"); press("Cancel")
+        self._press_edit(); write("Lock both sheds"); press("Cancel")
         ev("window.goOn = [...document.querySelectorAll('#toast button')].find(b => b.textContent === 'Continue editing'), 1")
         self.backend.record_delete(done, memory_store.details(ws, done)["tips"])
         disagree(("work", "Mow on Monday"), ("work", "Mow on Friday"))
@@ -2667,7 +2905,7 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         ev("document.querySelector('.top button[title=Refresh]').click()")
         self._wait_for("[...document.querySelectorAll('button.row')].some(r => r.textContent.includes('Buy bread'))", desc="the ordinary one")
         ev("[...document.querySelectorAll('button.row')].find(r => r.textContent.includes('Buy bread')).click()")
-        ev("document.querySelector('[data-focus=edit]').click()"); write("Buy rye bread"); press("Cancel")
+        self._press_edit(); write("Buy rye bread"); press("Cancel")
         ev("window.goOn = [...document.querySelectorAll('#toast button')].find(b => b.textContent === 'Continue editing'), 1")
         self.backend.record_delete(done, memory_store.details(ws, done)["tips"])
         self._click_menu("Memories")
@@ -2846,6 +3084,134 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         self.cdp.eval(row + ".querySelector('button').click()")
         self._wait_for(row + "?.textContent === ''")
         self.assertEqual(self.backend.restart_hints()["waiting"], [])
+
+    def test_every_screen_can_be_scrolled_to_its_end_in_a_small_window(self):
+        from aikb_app import harnesses, restart_hint
+        computer = self.backend.computer
+        h = harnesses.BY_ID["claude-code"]
+        mcp = computer.file(h)
+        mcp.write_text(harnesses.snippet(h, computer.command(h.id)), encoding="utf-8")
+        self.addCleanup(mcp.unlink, missing_ok=True)
+
+        hints = patch.object(restart_hint, "_folder", return_value=self.home / "test-scroll-hints")
+        hints.start()
+        self.addCleanup(hints.stop)
+
+        def leave():
+            self.bridge.told_save(h.id, "")
+            self.cdp.call("Emulation.clearDeviceMetricsOverride")
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+        self.addCleanup(leave)
+        self.cdp.call("Emulation.setDeviceMetricsOverride", {"width": 960, "height": 420, "deviceScaleFactor": 1, "mobile": False})
+
+        def fits(what):  # whatever sticks out of <main> is cut off, with no way to reach it
+            over = self.cdp.eval("(m => m.scrollHeight - m.clientHeight)(document.querySelector('main'))")
+            self.assertLessEqual(over, 1, what)
+
+        for label in self.cdp.eval("[...document.querySelectorAll('#menu button.mi b')].map(b => b.textContent.trim()).filter(t => t !== 'AIKB')"):
+            self._click_menu(label)
+            fits(label)
+        self._open_add_labels()
+        fits("Add memory")
+        self._click_menu("Assistants")
+        self._wait_for("Boolean(document.querySelector('[data-harness=\"claude-code\"] .pill'))")
+        self.cdp.eval("document.getElementById('told-open').click()")
+        self._wait_for("Boolean(document.querySelector('.told-tabs'))")
+        fits("What your assistants are told")
+        self.cdp.eval("[...document.querySelectorAll('.told-tabs button')].find(b => b.textContent === 'Claude Code').click()")
+        self._wait_for("document.querySelectorAll('.told-step').length === 4")
+        fits("What Claude Code is told")
+        last = "document.querySelector('.told-step:last-child').getBoundingClientRect().bottom <= innerHeight"
+        self.assertFalse(self.cdp.eval(last))
+        self.cdp.call("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 600, "y": 300, "deltaX": 0, "deltaY": 20000})
+        self._wait_for(last, timeout=10)
+        # Saving words keeps the place
+        self.cdp.eval("document.querySelector('.body').scrollTop = 120")
+        self._type_window_field("#told-words", "Answer in plain words.")
+        self.cdp.eval("(window.oldTold = document.querySelector('.told'), [...document.querySelectorAll('.told button')].find(b => b.textContent === 'Save').click())")
+        self._wait_for("document.querySelector('.told') !== window.oldTold")
+        self.assertEqual(self.cdp.eval("document.querySelector('.body').scrollTop"), 120)
+        self.assertEqual(self.cdp.eval("document.activeElement.id"), "told-words")
+
+    def test_what_assistants_send_shows_up_by_itself(self):
+        from aikb_app import note_memories
+        ev, service = self.cdp.eval, self.backend.m1
+        grants = memory_store.read_grants(service)
+        self.addCleanup(self.backend.set_capture_paused, service._read_meta().get("capture_paused", False))
+        self.backend.set_capture_paused(False)
+        self.backend.set_assistant_access("codex", "read-write", ["work"], None)
+        words = ["News one arrives alone", "News two waits for the pen", "News three comes last"]
+        path = "work/arrives-alone.md"
+        (self.ws / path).write_text("# Alone\nThe kiln is hot on Fridays.\n", encoding="utf-8")
+        suggest = lambda text: self.assertFalse(inbox.propose(service, "codex", "work", text, "news")[1])
+
+        def leave():
+            for key, job in note_memories._state(memory_store._store(self.ws))["jobs"].items():
+                if job["path"] == path:
+                    self.bridge.note_memory_decide(key, "skip")
+            (self.ws / path).unlink(missing_ok=True)
+            for row in inbox.waiting(service):
+                if row.get("text") in words:
+                    (memory_store.local_dir(self.ws) / "inbox" / (row["id"] + ".json")).unlink()
+            service._save_grants(grants)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+        self.addCleanup(leave)
+
+        mark = self.bridge.whats_new()["mark"]
+        self.bridge.get_overview()
+        self.bridge.note_list()
+        self.assertEqual(self.bridge.whats_new()["mark"], mark)  # looking is not news
+        self.cdp.call("Page.reload")
+        self._wait_ready()
+        count = "Number([...document.querySelectorAll('#menu button.mi')].find(b => b.textContent.includes('Inbox')).textContent.replace(/\\D/g, '') || 0)"
+        self._click_menu("Inbox")
+        before = ev(count)
+        front = ev("document.querySelector('.body').innerText")
+        suggest(words[0])
+        self._wait_for(f"{count} === {before + 1}", timeout=15)
+        if before:
+            self.assertEqual(ev("document.querySelector('.body').innerText"), front)  # the one being read stays in front
+
+        # A suggestion that takes the place of another one does not get its pressed button
+        ev("document.querySelector('main [data-focus=\"primary\"]').focus()")
+        kept = [(p, p.read_bytes()) for p in (memory_store.local_dir(self.ws) / "inbox").glob("*.json")]
+        for p, _ in kept:
+            p.unlink()
+        self._wait_for("document.querySelector('.body').innerText.includes('Nothing is waiting')", timeout=15)
+        ev("document.querySelector('main [data-focus=\"primary\"]').focus()")
+        for p, raw in kept:
+            p.write_bytes(raw)
+        self._wait_for(f"{count} === {before + 1}", timeout=15)
+        self.assertEqual(ev("document.activeElement.tagName"), "BODY")
+
+        # Nothing moves while someone writes
+        self._click_menu("Memories")
+        self._press_bulk('[data-focus="add-btn"]')
+        ev("(window.addPage = document.querySelector('.body'), true)")
+        suggest(words[1])
+        time.sleep(4)
+        self.assertTrue(ev("document.querySelector('.body') === window.addPage"))
+
+        self._click_menu("Memories")
+        self._press_bulk("main button", "Show deleted")
+        self._wait_for(f"{count} === {before + 2}", timeout=15)
+        self._press_bulk("main button", "Showing deleted")
+        self._press_bulk("#menu button", "Work")  # one scope's list was open last
+        suggest(words[2])
+        self._wait_for("document.querySelector('.top h1').textContent === 'Work'")
+        self._click_menu("Notes")
+        self._wait_for(f"{count} === {before + 3}", timeout=15)
+        self.assertEqual(self.bridge.note_memory_queue([path])["count"], 1)
+        self._wait_for("document.getElementById('note-conversion')?.textContent.includes('waiting')", timeout=15)
+        ev("[...document.querySelectorAll('#note-conversion summary')].find(s => s.textContent === 'Show the prompt').click()")
+        note = note_memories.next_note(service, "codex", note_memories._state(memory_store._store(self.ws))["request"])
+        self._wait_for("document.getElementById('note-conversion').textContent.includes('handed to an assistant')", timeout=15)
+        self.assertTrue(ev("[...document.querySelectorAll('#note-conversion details')].find(d => d.textContent.includes('Show the prompt')).open"))
+        self.assertFalse(note_memories.submit(service, "codex", note["id"], [
+            dict(text="The kiln is hot on Fridays.", topic="kiln", section=note["sections"][0]["section"])])[1])
+        self._wait_for("document.getElementById('note-conversion').textContent.includes('ready for review')", timeout=15)
 
     def test_claude_permission_requires_a_click_and_can_be_removed(self):
         from aikb_app import tool_permission, harnesses

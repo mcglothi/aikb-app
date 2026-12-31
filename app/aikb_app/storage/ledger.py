@@ -778,7 +778,7 @@ class Store:
                         self._clear_held(e["record"])
             return item.ref
 
-    def save_edits(self, records, expected, guard):
+    def save_edits(self, records, expected, guard, *, step=lambda phase: None):
         """Preflight all parts against one snapshot before publishing any of them."""
         with self._write():
             for memory, tips in expected.items():
@@ -789,7 +789,7 @@ class Store:
                 self._check_save(item)
             guard()
             for item, raw in parts:
-                self._activate(item, raw)
+                self._activate(item, raw, step)
             return [f"{item.ref}:{i}" for item, _ in parts for i in range(len(item.entries))]
 
     def edit_revisions(self, revision):

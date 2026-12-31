@@ -262,11 +262,23 @@ class Aikb2JsBridge:
     def note_keep_documents(self, folder):
         return self._b.note_keep_documents(folder)
 
+    def note_memory_put_back(self, paths):
+        return self._b.note_memory_put_back(paths)
+
     def note_memory_group(self, id):
         return self._b.note_memory_group(id)
 
     def note_memory_decide(self, id, action, selection=None):
         return self._b.note_memory_decide(id, action, selection)
+
+    def note_memory_groups(self):
+        return self._b.note_memory_groups()
+
+    def note_memory_decide_many(self, groups):
+        return self._b.note_memory_decide_many(groups)
+
+    def note_memory_skip_many(self, ids):
+        return self._b.note_memory_skip_many(ids)
 
     def note_read(self, path):
         return self._b.note_read(path)
@@ -330,6 +342,24 @@ class Aikb2JsBridge:
 
     def feedback_open(self, kind):
         return self._b.feedback_open(kind)
+
+    def feedback_list(self):
+        return self._b.feedback_list()
+
+    def feedback_add(self, text, kind, where):
+        return self._b.feedback_add(text, kind, where)
+
+    def feedback_edit(self, original, text, kind, where):
+        return self._b.feedback_edit(original, text, kind, where)
+
+    def feedback_remove(self, originals):
+        return self._b.feedback_remove(originals)
+
+    def feedback_draft(self, notes):
+        return self._b.feedback_draft(notes)
+
+    def feedback_open_draft(self, kind, title, body):
+        return self._b.feedback_open_draft(kind, title, body)
 
     def history_switch(self, on):
         return self._b.history_switch(on)
@@ -402,6 +432,9 @@ class Aikb2JsBridge:
 
     def assistants_used(self):
         return self._b.assistants_used()
+
+    def whats_new(self):
+        return self._b.whats_new()
 
     def notes_save(self, chosen):
         return self._b.notes_save(chosen)

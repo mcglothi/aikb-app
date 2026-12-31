@@ -30,6 +30,7 @@ from aikb_app.first_steps import FirstStepsOwner
 from aikb_app.show_file import ReportOwner
 from aikb_app.export_all import ExportOwner
 from aikb_app.updates import UpdateOwner
+from aikb_app.feedback import FeedbackOwner
 from aikb_app.hand_edits import HandEditOwner
 from aikb_app.note_list import NoteListOwner
 from aikb_app.note_memories import NoteMemoriesOwner
@@ -66,7 +67,7 @@ def _safe_filename(stem: str, ext: str) -> str:
     return f"{clean}-{ts}-{uuid.uuid4().hex[:6]}{ext}"
 
 
-class Aikb2PreviewBackend(RecordOwner, BackupOwner, FolderOwner, HarnessOwner, OwnWordsOwner, UpgradeOwner, GithubOwner, NotesOwner, FirstStepsOwner, BetterSearchOwner, SettingsOwner, WindowPreferencesOwner, ReportOwner, ExportOwner, UpdateOwner, HandEditOwner, NoteListOwner, NoteMemoriesOwner, GuideOwner, MessagesOwner, AgentMessagesOwner, MeldOwner, HistoryOwner):
+class Aikb2PreviewBackend(RecordOwner, BackupOwner, FolderOwner, HarnessOwner, OwnWordsOwner, UpgradeOwner, GithubOwner, NotesOwner, FirstStepsOwner, BetterSearchOwner, SettingsOwner, WindowPreferencesOwner, ReportOwner, ExportOwner, UpdateOwner, FeedbackOwner, HandEditOwner, NoteListOwner, NoteMemoriesOwner, GuideOwner, MessagesOwner, AgentMessagesOwner, MeldOwner, HistoryOwner):
     """Single narrow backend exposed to AIKB 2.0 Preview Desktop UI and unified CLI."""
 
     def __init__(

@@ -3,6 +3,7 @@
 Notes and memories are both first-class. AIKB commits memories by itself; a note is only committed after the person has seen its name here.
 """
 import os
+from contextlib import suppress
 from pathlib import Path
 
 from aikb_app import app_settings, filelock, memory_store, platform_dirs, record_sync
@@ -15,6 +16,8 @@ NOTES = (".md", ".markdown", ".txt")
 LARGE = 2_000_000  # not checked for passwords
 LARGE_FILE = 95_000_000  # GitHub refuses 100 MB, and the whole upload with it
 MOST = 300  # files in one list
+MANY = 10  # so many at the first save are likely old edits: the person selects them
+SAVED = "notes-saved"  # there once notes were saved from this computer
 
 
 def _problem(file):
@@ -98,7 +101,8 @@ def look(root):
             one["blob"] = blobs[one["path"]].decode() if one["path"] in blobs else None
     except Stop as stop:
         return dict(status=stop.status, message=_words(stop), files=[], left=[], more=0)
-    return dict(status="ok", files=files, refuse=app_settings.read()["secret_check"] == "refuse", left=sorted(left), more=max(0, len(names) - MOST))
+    return dict(status="ok", files=files, refuse=app_settings.read()["secret_check"] == "refuse", left=sorted(left), more=max(0, len(names) - MOST),
+                first=len(names) > MANY and not (store.local / SAVED).exists())
 
 
 def _words(stop):
@@ -139,6 +143,8 @@ def save(root, chosen):
                     return b"100755" if (root / path).stat().st_mode & 0o100 else b"100644"
                 return old[path][0] if path in old and old[path][0] in (b"100644", b"100755") else b"100644"
             record_sync.commit_exactly(repo, {path: (mode(path), blob) if blob else None for path, blob in wanted.items()}, "AIKB: save notes")
+            with suppress(OSError):
+                (store.local / SAVED).touch()
     except FileNotFoundError:
         return dict(status="notes_changed", message=record_sync.WORDS["notes_changed"])
     except Stop as stop:

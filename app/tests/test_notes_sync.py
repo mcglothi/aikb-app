@@ -27,7 +27,7 @@ class Notes(Folders):
 
     def test_nothing_changed(self):
         ms.add(self.a, "personal", "Coffee")  # AIKB commits its own files by itself
-        self.assertEqual(ns.look(self.a), {"status": "ok", "files": [], "refuse": False, "left": [], "more": 0})
+        self.assertEqual(ns.look(self.a), {"status": "ok", "files": [], "refuse": False, "left": [], "more": 0, "first": False})
 
     def test_chosen_notes_reach_the_other_computer(self):
         (self.a / "work").mkdir()
@@ -46,6 +46,13 @@ class Notes(Folders):
         self.ok(self.b)
         self.assertEqual((self.b / "work/plan é.md").read_bytes().replace(b"\r\n", b"\n"), "The why and the how\n".encode())
         self.assertFalse((self.b / "secret.md").exists())
+
+    def test_many_files_at_the_first_save_are_not_chosen_for_the_person(self):
+        for n in range(12):
+            (self.a / f"old {n}.md").write_bytes(b"waited here\n")
+        self.assertTrue(ns.look(self.a)["first"])
+        self.assertEqual(ns.save(self.a, [self.files()["old 0.md"]])["status"], "ok")
+        self.assertFalse(ns.look(self.a)["first"])
 
     def test_removed(self):
         (self.a / "notes.md").unlink()

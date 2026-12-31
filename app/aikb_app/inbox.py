@@ -164,9 +164,9 @@ def propose(service, assistant, scope, text, topic=None, *, source=None, step=la
     return "Sent for review", False
 
 
-def _keys(store, scope, text):
+def _keys(store, scope, text, *, workspace=None):
     """What rejecting this text names: the statement as written, and without the marks around the sentence."""
-    workspace = memories._workspace_id(store.root)
+    workspace = workspace or memories._workspace_id(store.root)
     bare = text.strip().lstrip(OPENING).rstrip(CLOSING).strip()
     return {candidate(workspace, scope, t) for t in (text, bare) if t}
 
@@ -388,7 +388,7 @@ def _decide(store, service, path, action, text, seen, confirmed, topic, step, *,
             if automatic:
                 return dict(status="waiting")
             if custom:
-                return dict(status="error", message="One of these scopes already has this text. Untick it and try again.",
+                return dict(status="error", message="One of these scopes already has this text. Leave that scope out and try again.",
                             scopes=duplicates)
             path.unlink()
             return dict(status="ok", changes=[dict(message=memories.ALREADY_HAVE)])

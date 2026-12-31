@@ -163,7 +163,7 @@
     target.value = info.default;
     const sure = el("input", { id: "wsl-confirm", type: "checkbox" });
     const copy = button("Copy it and open", async () => {
-      if (!sure.checked) { out.textContent = "Close the apps that use the old AIKB, then tick the box."; return; }
+      if (!sure.checked) { out.textContent = "Close the apps that use the old AIKB, then check the box."; return; }
       copy.disabled = true;
       out.textContent = "Copying and checking your files. Keep this window open.";
       const res = await api().import_wsl(source.value, target.value, document.querySelector("input[name=wsl-mode]:checked").value, true);
