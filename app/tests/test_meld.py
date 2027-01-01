@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import unittest
 import uuid
 from unittest.mock import patch
@@ -33,6 +34,27 @@ class Meld(test_agent_messages.Setup):
         text, error = self.ask(server, "aikb_mind_meld", **args)
         self.assertFalse(error, text)
         return text
+
+    def test_who_is_at_work_before_an_update(self):
+        for who in ("claude-code", "codex", "antigravity"):
+            self.grant(who)
+        self.assertEqual(meld.in_use(self.root), [])
+        sessions = {who: meld.Session(self.back.m1, who) for who in ("claude-code", "antigravity")}
+        for session in sessions.values():
+            session.start(); self.addCleanup(session.close)
+        self.assertEqual(meld.in_use(self.root), ["antigravity", "claude-code"])
+        later = time.time() + 300  # connected, but quiet
+        home = self.root.parent / "claude-home"
+        log = home / "projects/apollo/one.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text("{}\n")
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}):
+            os.utime(log, (later - 90, later - 90))
+            self.assertEqual(meld.in_use(self.root, now=later), [])
+            os.utime(log, (later - 10, later - 10))  # still working on something without asking AIKB
+            self.assertEqual(meld.in_use(self.root, now=later), ["claude-code"])
+            sessions["claude-code"].close()  # its app has gone, whatever its files say
+            self.assertEqual(meld.in_use(self.root, now=later), [])
 
     def test_the_reasons_to_use_aikb_come_first(self):
         """Codex reads only the beginning of this text before it looks a tool up (measured: 280 letters are enough, 460 are not)."""
@@ -375,6 +397,38 @@ class Screen(test_upgrade_window.Browser, test_export_all.Base):
             live.clear()
             self.cdp.eval("window.dispatchEvent(new Event('focus'))")
             self.until("!document.body.textContent.includes('Asked next')")
+
+    def test_the_page_follows_the_sessions_by_itself(self):
+        back = Aikb2PreviewBackend(self.root, pd.staging_dir(), pd.state_dir())
+        self.addCleanup(lambda: hasattr(back.m1, "note_warmup") and back.m1.note_warmup.close())
+        now = meld.datetime.now(meld.timezone.utc)
+        live = [dict(app="codex", key=f"k{n}", folder="apollo", last_activity=(now - meld.timedelta(hours=n * 3)).isoformat(),
+                     request=f"Request {n}", answer="", files=[]) for n in range(2)]
+        looks = []
+        with patch.object(meld.meld_live, "sessions", lambda *a, **k: looks.append(1) or [dict(x) for x in live]):
+            self.browse(Aikb2JsBridge(back), "window.html")
+            self.until("Boolean(window.__aikbPreviewReady && document.querySelector('#menu button.mi'))")
+            open_page = "[...document.querySelectorAll('#menu button.mi')].find(b => b.textContent.includes('%s')).click()"
+            self.cdp.eval(open_page % "Mind Meld")
+            self.until("document.body.innerText.includes('Request 0')")
+            self.cdp.eval("document.querySelector('details[data-key=\"file codex k1\"]').open = true, document.querySelector('details[data-key=\"file codex k1\"] summary').focus()")
+            live[0]["answer"] = "It answered meanwhile"
+            self.until("document.body.innerText.includes('It answered meanwhile')")  # no click and no focus event
+            self.assertTrue(self.cdp.eval("document.querySelector('details[data-key=\"file codex k1\"]').open"))
+            self.assertEqual(self.cdp.eval("document.activeElement.closest('[data-key]').dataset.key"), "file codex k1")
+            self.picture("meld-follows")
+            # Text that the person is selecting stays selected
+            self.cdp.eval("getSelection().selectAllChildren(document.querySelector('.meld-said'))")
+            live[0]["answer"] = "One more"
+            time.sleep(5)
+            self.assertFalse(self.cdp.eval("getSelection().isCollapsed || document.body.innerText.includes('One more')"))
+            self.cdp.eval("getSelection().removeAllRanges()")
+            self.until("document.body.innerText.includes('One more')")
+            self.cdp.eval(open_page % "Memories")
+            time.sleep(1)
+            before = len(looks)
+            time.sleep(5)
+            self.assertEqual(len(looks), before)  # nothing is read while the page is closed
 
     def test_nothing_yet(self):
         back = Aikb2PreviewBackend(self.root, pd.staging_dir(), pd.state_dir())

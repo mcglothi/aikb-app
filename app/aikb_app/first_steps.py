@@ -100,7 +100,10 @@ class FirstStepsOwner:
                 mark.append([info.st_mtime_ns, info.st_size])
             except OSError:
                 mark.append(None)
-        return {"status": "ok", "mark": json.dumps(mark)}
+        from aikb_app import auto_sync
+
+        saved = auto_sync._settings(auto_sync._state_file(self.workspace_dir))
+        return {"status": "ok", "mark": json.dumps(mark), "sync_behind": auto_sync._behind(saved, auto_sync.time.time())}
 
     def assistants_used(self):
         return {"status": "ok", "used": last_used(self.workspace_dir)}

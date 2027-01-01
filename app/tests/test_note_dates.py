@@ -112,8 +112,9 @@ class NoteDates(unittest.TestCase):
         (plain / "a.md").write_text("x")
         today = f" | file dated {datetime.fromtimestamp((plain / 'a.md').stat().st_mtime).date()}"
         self.assertEqual(self.day("a.md", plain), today)
-        with mock.patch.object(note_dates.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 1)):
+        with mock.patch("aikb_app.record_sync._run_command", side_effect=subprocess.TimeoutExpired("git", 1)) as asked:
             self.assertRegex(self.day("work/old.md"), r"^ \| file dated ")
+            asked.assert_called()
         with mock.patch.object(note_dates, "_folder", side_effect=RuntimeError):
             self.assertIsNone(self.day("work/old.md"))
 

@@ -1170,6 +1170,11 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
                 rows = [dict(text="Release labels are blue.", topic="release labels", section=note["sections"][0]["section"])] if path == paths[2] else []
                 self.assertFalse(note_memories.submit(self.backend.m1, "codex", note["id"], rows)[1])
             self._wait_for(menu + ".includes('1 to review')")  # by itself, without a refresh
+            self.assertTrue(ev("""(() => {  // the name stays whole beside large numbers
+                const row = document.querySelector('[data-menu-view=note]'), name = row.querySelector('b');
+                for (const part of row.querySelectorAll('i')) part.textContent = part.textContent.replace(/[0-9]+/, '1234');
+                return name.scrollWidth <= name.clientWidth;
+            })()"""))
             self._wait_for("document.querySelector('#notes-nothing summary')?.textContent === '2 notes had nothing to save'")
             ev("document.querySelector('#notes-nothing').open = true")
             if os.environ.get("AIKB_TEST_PICTURES"):
@@ -1184,6 +1189,73 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
             note_memories._write(store, prior_queue)
             for file in files:
                 file.unlink(missing_ok=True)
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+    def test_rc9_review_all_filter_warnings_and_select_all(self):
+        from aikb_app import note_memories
+
+        ev = self.cdp.eval
+        paths = ["work/filter-a.md", "work/filter-b.md"]
+        files = [self.ws / path for path in paths]
+        grants = self.backend.m1.grants_path
+        prior_grants, prior_paused = grants.read_bytes(), self.backend.m1._read_meta().get("capture_paused", False)
+        prior_queue = note_memories._state(memory_store._store(self.ws))
+        shown = "[...document.querySelectorAll('.note-review-row')].filter(row => row.offsetParent).length"
+        status = "document.querySelector('#note-review-all [role=status]').textContent"
+        choose = "(() => { const f = document.getElementById('note-review-show'); f.value = '%s'; f.dispatchEvent(new Event('change')) })()"
+        try:
+            self.backend.set_assistant_access("codex", "read-write", ["work"])
+            self.backend.set_capture_paused(False)
+            for file in files:
+                file.write_text("# Filter fixture\nReset the password every spring.\n", encoding="utf-8")
+            self.assertEqual(self.bridge.note_memory_queue(paths)["count"], 2)
+            request = note_memories._state(memory_store._store(self.ws))["request"]
+            for index in range(2):
+                note = note_memories.next_note(self.backend.m1, "codex", request)
+                section = note["sections"][0]["section"]
+                suggestions = [dict(text=f"Water garden bed {index + 1} on Mondays.", topic="garden", section=section)]
+                if index == 0:
+                    suggestions.append(dict(text="The password is changed every spring.", topic="accounts", section=section))
+                self.assertFalse(note_memories.submit(self.backend.m1, "codex", note["id"], suggestions)[1])
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+            self._click_menu("Notes")
+            self._press_bulk('#note-conversion button[data-focus="review-all"]')
+            self._wait_for(status.replace("').", "')?.") + " === '2 of 3 selected'")
+            self.assertNotIn("Select this note", ev("document.querySelector('#note-review-all').textContent"))
+            self.assertIn("password", ev("document.querySelector('#note-review-all .note-warning').textContent"))
+            if os.environ.get("AIKB_TEST_PICTURES"):
+                Path(os.environ["AIKB_TEST_PICTURES"], "review-all.png").write_bytes(
+                    __import__("base64").b64decode(self.cdp.call("Page.captureScreenshot")["data"]))
+            ev(choose % "left")
+            self.assertEqual((ev(shown), ev("[...document.querySelectorAll('.note-review-group')].filter(g => g.offsetParent).length")), (1, 1))
+            self._press_bulk("#note-review-all button", "Select all shown")
+            self.assertEqual(ev(status), "3 of 3 selected, 1 with a warning")
+            self.assertEqual(ev(shown), 1)  # it does not jump away under the pointer
+            ev(choose % "left")
+            self.assertEqual(ev(shown), 0)
+            self.assertTrue(ev("document.querySelector('#note-review-all').innerText.includes('Nothing to show here')"))
+            ev(choose % "warned")
+            self._press_bulk("#note-review-all button", "Clear all shown")
+            self.assertEqual((ev(shown), ev(status)), (1, "2 of 3 selected"))
+            ev(choose % "all")
+            self._press_bulk("#note-review-all button", "Clear all")
+            self._press_bulk("#note-review-all button", "Select all safe ones")
+            self.assertEqual((ev(shown), ev(status)), (3, "2 of 3 selected"))
+            self._press_bulk("#note-review-all button", "Select all")
+            self._press_bulk("#note-review-all button", "Save selected")
+            self._wait_for("document.querySelector('#toast')?.textContent.includes('3 memories saved from 2 notes.')")
+        finally:
+            for file in files:
+                file.unlink(missing_ok=True)
+            for memory in self.bridge.record_overview()["memories"]:
+                if memory.get("source", {}).get("note") in paths and not memory["deleted"]:
+                    self.bridge.record_delete(memory["memory"], memory["tips"])
+            with memory_store._open(self.ws, save=True) as store:
+                note_memories._write(store, prior_queue)
+            grants.write_bytes(prior_grants)
+            self.backend.set_capture_paused(prior_paused)
             self.cdp.call("Page.reload")
             self._wait_ready()
 
@@ -3010,9 +3082,55 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         self.assertNotIn("updates_install_restart", fake.calls)
         fake.restart_error = "The helper could not start."
         self._update_click("restart")
+        self._wait_for("Boolean(document.querySelector('#record-dialog[open]'))")
         self.cdp.eval("document.getElementById('record-dialog-confirm').click()")
         self._wait_for("document.getElementById('updates-answer')?.textContent === 'The helper could not start.'")
         self.assertTrue(self.cdp.eval("Boolean(document.querySelector('#updates-restart:not([disabled], [hidden])'))"))
+
+    def test_update_waits_for_assistants_at_work(self):
+        fake = self._with_update_window(can_install=True, newer=True)
+        fake.in_use = ["Claude Code"]
+        self._click_menu("Help and support")
+        self._update_click("install")
+        self._wait_for("document.getElementById('updates-progress')?.value === 34000000")
+        fake.job = dict(step="ready")
+        self._wait_for("document.getElementById('updates-answer')?.textContent === "
+                       "'Claude Code is using AIKB right now. AIKB updates when it is finished.'")
+        self.assertEqual(self.cdp.eval("document.getElementById('updates-restart').textContent"), "Update now anyway")
+        polls = fake.calls.count("updates_install_state")
+        deadline = time.monotonic() + 8
+        while fake.calls.count("updates_install_state") == polls and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertGreater(fake.calls.count("updates_install_state"), polls)
+        self.assertNotIn("updates_install_restart", fake.calls)
+        fake.in_use = []
+        self.assertTrue(fake.restarted.wait(8))
+        self.assertEqual(fake.calls.count("updates_install_restart"), 1)
+
+    def test_update_need_not_wait_for_assistants(self):
+        fake = self._with_update_window(can_install=True, newer=True)
+        fake.in_use = ["Claude Code", "Codex"]
+        self._update_click_from_help()
+        fake.job = dict(step="ready")
+        self._wait_for("document.getElementById('updates-answer')?.textContent === "
+                       "'Claude Code and Codex are using AIKB right now. AIKB updates when they are finished.'")
+        self.assertNotIn("updates_install_restart", fake.calls)
+        self._update_click("cancel")
+        self._wait_for("document.getElementById('updates-answer')?.textContent === 'The update was cancelled.'")
+        time.sleep(3.3)
+        self.assertNotIn("updates_install_restart", fake.calls)
+        self._update_click("install")
+        self._wait_for("document.getElementById('updates-progress-label')?.textContent.includes('34 of 120')")
+        self._wait_for("document.getElementById('updates-progress')?.hidden === false")
+        fake.job = dict(step="ready")
+        self._wait_for("document.getElementById('updates-restart')?.textContent === 'Update now anyway'")
+        self._update_click("restart")
+        self.assertTrue(fake.restarted.wait(5))
+
+    def _update_click_from_help(self):
+        self._click_menu("Help and support")
+        self._update_click("install")
+        self._wait_for("document.getElementById('updates-progress')?.value === 34000000")
 
     def test_update_error_and_cancel_allow_retry(self):
         fake = self._with_update_window(can_install=True, newer=True)
@@ -3599,6 +3717,177 @@ class WindowBrowserBehaviorTests(unittest.TestCase):
         self.assertEqual(json.loads(permission.read_bytes())["permissions"]["allow"], ["mcp(aikb/*)"])
         grant = self.backend.m1.get_grants()["assistants"]["antigravity"]
         self.assertEqual((grant["mode"], grant["domains"]), ("read-only", ["work"]))
+
+    def _open_sync_fixture(self, groups, scenario="", first=False, refuse=False):
+        source = """
+        window.addEventListener("pywebviewready", () => {
+          let groups = GROUPS, patterns = [], first = FIRST;
+          const scenario = SCENARIO;
+          const api = pywebview.api, get = api.get_overview, records = api.record_overview;
+          const connected = result => Object.assign(result, {git_remote: {
+            ...result.git_remote, has_repo: true, has_remote: true, git_available: true
+          }});
+          window.syncCalls = [];
+          api.get_overview = async (...args) => {
+            const result = await get(...args);
+            connected(result.workspace.records);
+            return result;
+          };
+          api.record_overview = async (...args) => connected(await records(...args));
+          api.notes_look = async () => { syncCalls.push(["old popup"]); return {status: "ok", files: []}; };
+          api.sync_overview = async () => {
+            syncCalls.push(["overview"]);
+            return {status: "ok", first, refuse: REFUSE, groups,
+              seen: Object.fromEntries(groups.map(g => [g.id, "seen-" + g.id])),
+              never_count: patterns.length ? 5095 : 0, never_rules: patterns.length, left_out: 0, left_out_sample: [], safe: groups.every(g => g.kind === "other")};
+          };
+          api.sync_group_files = async (id, offset, limit) => {
+            syncCalls.push(["files", id, offset, limit]);
+            return {status: "ok", total: 5095, files: Array.from({length: Math.min(limit, 5095-offset)},
+              (_, i) => "tools/downloads/part-" + (offset+i))};
+          };
+          api.sync_never = async (paths, ids) => {
+            syncCalls.push(["never", paths, ids]);
+            groups = groups.filter(g => !ids.includes(g.id));
+            patterns = ["/tools/downloads/"];
+            return {status: "ok", patterns, skipped: []};
+          };
+          api.sync_never_list = async () => ({status: "ok", patterns});
+          api.sync_again = async chosen => {
+            syncCalls.push(["again", chosen]);
+            groups = GROUPS;
+            patterns = [];
+            return {status: "ok", patterns: chosen};
+          };
+          api.sync_save_groups = async (ids, seen, sure) => {
+            syncCalls.push(["save", ids, seen, sure]);
+            if (scenario === "changed" && first) {
+              first = false;
+              return {status: "notes_changed", message: "A file changed. Look at the list again."};
+            }
+            const risky = ids.includes("other") && !sure;
+            groups = groups.filter(g => !ids.includes(g.id) || (g.id === "other" && risky));
+            return risky ? {status: "ok", saved: 1, skipped: [{path: "other/deploy.env", reason: "secret"}],
+              retry_seen: {other: "seen-remainder"}} : {status: "ok", saved: ids.length, skipped: []};
+          };
+          api.repository_check = async () => ({status: "ok", message: "Read access checked."});
+          api.share_with_organization = async (...args) => {
+            syncCalls.push(["share", ...args]);
+            return {status: "ok"};
+          };
+          let runs = 0;
+          api.sync_committed = async (...args) => {
+            syncCalls.push(["sync", ...args]);
+            runs++;
+            if (scenario === "questions" && runs === 1)
+              return {status: "upload_blocked", organization: "Example Team", message: "Review who can read it."};
+            if (scenario === "questions" && runs === 2)
+              return {status: "notes_conflict", files: ["work/weekly.md"]};
+            return {status: "ok", pushed: args[1], message: "Finished."};
+          };
+        }, {once: true});
+        """
+        for marker, value in (("GROUPS", groups), ("SCENARIO", scenario), ("FIRST", first), ("REFUSE", refuse)):
+            source = source.replace(marker, json.dumps(value))
+        script = self.cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": source})["identifier"]
+
+        def restore():
+            self.cdp.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": script})
+            self.cdp.call("Page.reload")
+            self._wait_ready()
+
+        self.addCleanup(restore)
+        self.cdp.call("Page.reload")
+        self._wait_ready()
+        self._click_menu("Sync and backup")
+        self._wait_for("Boolean(document.querySelector('#btn-sync:not(:disabled)'))", timeout=8)
+
+    def test_sync_groups_page_5095_files_and_never_sync_undo(self):
+        from tests.window_demo import sync_group_fixture
+
+        self._open_sync_fixture([sync_group_fixture(
+            "tools", "tool_files", title="tools/downloads", kind="other", count=5095)])
+        ev = self.cdp.eval
+        self.assertEqual(ev("document.querySelectorAll('.sync-group').length"), 1)
+        self.assertIn("5,095 files", ev("document.querySelector('.sync-group').textContent"))
+        self.assertEqual(ev("syncCalls"), [["overview"]])
+        self.cdp.call("Emulation.setDeviceMetricsOverride", {
+            "width": 900, "height": 820, "deviceScaleFactor": 1, "mobile": False})
+        self.addCleanup(self.cdp.call, "Emulation.clearDeviceMetricsOverride")
+        self._press_bulk(".sync-group summary", "Show files")
+        self._wait_for("document.querySelectorAll('.sync-files li').length === 200", timeout=8)
+        self._press_bulk(".sync-files button", "Next files")
+        self._wait_for("document.querySelector('.sync-files li')?.textContent.endsWith('part-200')", timeout=8)
+        self._press_bulk(".sync-bulk button", "Select all")
+        self._click_menu("Settings")
+        self._click_menu("Sync and backup")
+        self._wait_for("document.querySelector('.sync-files li')?.textContent.endsWith('part-200')", timeout=8)
+        self.assertTrue(ev("document.querySelector('.sync-group input').checked"))
+        self.assertTrue(ev("""[document.documentElement, document.querySelector('.body'),
+            document.querySelector('.page')].every(node => node.scrollWidth <= node.clientWidth)"""))
+        self._press_bulk(".sync-group button", "Never sync this folder")
+        self._wait_for("document.querySelector('#sync-never-list')?.open === false", timeout=8)
+        self._press_bulk("#sync-never-list summary", "Never synced on this computer")
+        self._wait_for("document.querySelector('#sync-never-list button')?.textContent === 'Sync again'", timeout=8)
+        self._press_bulk("#toast button", "Undo")
+        self._wait_for("Boolean(document.querySelector('.sync-group')) && !document.querySelector('#sync-never-list')", timeout=8)
+        self.assertIn(["again", ["/tools/downloads/"]], ev("syncCalls"))
+        self._press_bulk(".sync-bulk button", "Select all")
+        self._press_bulk(".sync-bulk button", "Never sync selected")
+        self._wait_for("Boolean(document.querySelector('#sync-never-list'))", timeout=8)
+        self._press_bulk("#sync-never-list button", "Sync again")
+        self._wait_for("Boolean(document.querySelector('.sync-group'))", timeout=8)
+
+    def test_sync_now_saves_selected_notes_and_keeps_existing_questions(self):
+        from tests.window_demo import sync_group_fixture
+
+        self._open_sync_fixture([
+            sync_group_fixture("ready", "ready"), sync_group_fixture("removed", "removed"),
+            sync_group_fixture("other", "unknown_folder", title="other", kind="other"),
+        ], "questions")
+        ev = self.cdp.eval
+        self.assertTrue(ev("document.querySelector('[data-sync-group=ready]').checked"))
+        self._press_bulk("[data-sync-group=removed]")
+        self._press_bulk("#btn-sync")
+        self._wait_for("document.querySelector('#record-dialog[open] #record-dialog-title')?.textContent.includes('Everyone at Example Team')", timeout=8)
+        self._press_bulk("#record-dialog-confirm", "Our team shares this AIKB")
+        self._wait_for("document.querySelector('#record-dialog[open] #record-dialog-title')?.textContent.includes('same note was changed')", timeout=8)
+        self._press_bulk("#record-dialog-confirm", "Keep both")
+        self._wait_for("document.querySelector('#sync-state-line')?.textContent.includes('safe in your private copy')", timeout=8)
+        self.assertEqual([row[:2] for row in ev("syncCalls") if row[0] == "save"], [["save", ["ready", "removed"]]])
+        self.assertIn(["sync", "origin", True, False, True], ev("syncCalls"))
+        self.assertFalse(ev("syncCalls.some(([name]) => name === 'old popup') || Boolean(document.querySelector('#notes-ask'))"))
+        self._press_bulk("#connect-card button", "Check who can read it")
+        self._wait_for("document.querySelector('#connect-card .connect-note')?.textContent === 'Read access checked.'", timeout=8)
+
+    def test_sync_selected_names_a_skipped_secret_and_confirms_retry(self):
+        from tests.window_demo import sync_group_fixture
+
+        self._open_sync_fixture([
+            sync_group_fixture("ready", "ready"), sync_group_fixture("secret", "secret"),
+            sync_group_fixture("other", "unknown_folder", title="other", kind="other", count=2),
+        ], first=True)
+        ev = self.cdp.eval
+        self.assertFalse(ev("document.querySelector('[data-sync-group=ready]').checked"))
+        self._press_bulk("[data-sync-group=ready]")
+        self._press_bulk("[data-sync-group=other]")
+        self._press_bulk(".sync-bulk button", "Sync selected")
+        self._wait_for("document.querySelector('#record-dialog[open] #record-dialog-text')?.textContent.includes('other/deploy.env — May contain a password or key.')", timeout=8)
+        self.assertFalse(ev("syncCalls.some(([name]) => name === 'sync')"))
+        self._press_bulk("#record-dialog-confirm", "Sync anyway")
+        self._wait_for("document.querySelector('#toast')?.textContent.includes('2 files saved for sync.')", timeout=8)
+        self.assertIn(["save", ["other"], {"other": "seen-remainder"}, ["other/deploy.env"]], ev("syncCalls"))
+        self._wait_for("document.querySelector('#sync-state-line').textContent.includes('1 note has changes that are only on this computer')", timeout=8)
+
+    def test_sync_changed_groups_reload_without_upload(self):
+        from tests.window_demo import sync_group_fixture
+
+        self._open_sync_fixture([sync_group_fixture("ready", "ready")], "changed", first=True)
+        self._press_bulk("[data-sync-group=ready]")
+        self._press_bulk("#btn-sync")
+        self._wait_for("document.querySelector('#btn-sync:not(:disabled)') && document.querySelector('#toast').textContent.includes('A file changed')", timeout=8)
+        self.assertEqual(self.cdp.eval("syncCalls.map(([name]) => name)"), ["overview", "save", "overview"])
+        self.assertTrue(self.cdp.eval("document.querySelector('[data-sync-group=ready]').checked"))
 
     def test_04_assistants_screen_and_sync_screen(self):
         self._click_menu("Assistants")

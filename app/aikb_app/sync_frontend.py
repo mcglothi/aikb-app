@@ -18,6 +18,9 @@ def _git(root: Path, *args: str, input_text: str | None = None) -> subprocess.Co
     if not executable:
         raise RuntimeError("Git is unavailable")
     env = {**{k: v for k, v in os.environ.items() if k not in device_grants._ELSEWHERE}, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"}
+    if record_sync.background_git.get():
+        done = record_sync._Repo(root).run(*args, data=input_text.encode() if input_text else None, timeout=30)
+        return subprocess.CompletedProcess(done.args, done.returncode, os.fsdecode(done.stdout), os.fsdecode(done.stderr))
     return subprocess.run([executable, *args], cwd=root, capture_output=True,
                           text=True, input=input_text, env=env, timeout=30)
 
@@ -133,12 +136,15 @@ def forget_share(url: str) -> None:
             known.pop(remote_privacy.key(url), None)
 
 
-def sync(root: Path, remote: str = "origin", *, push: bool = False, legacy_clients_ready: bool = False, resolver=None, keep_both: bool = False) -> dict:
+def sync(root: Path, remote: str = "origin", *, push: bool = False, legacy_clients_ready: bool = False, resolver=None, keep_both: bool = False, automatic=None) -> dict:
     problem = _ready(root, remote)
     if problem:
         return problem
     if memory_store.is_format3(root):
-        return record_sync.sync(root, remote, push=push, safety=lambda: check_safety(root, remote, resolver=resolver), keep_both=keep_both)
+        return record_sync.sync(root, remote, push=push, safety=lambda: check_safety(root, remote, resolver=resolver),
+                                keep_both=keep_both, automatic=automatic)
+    if automatic:
+        return {"status": "upgrade_required"}
     try:
         platform_dirs.require_save(root)
     except platform_dirs.MissingWorkspace as exc:

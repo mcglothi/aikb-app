@@ -439,6 +439,30 @@ class Aikb2JsBridge:
     def notes_save(self, chosen):
         return self._b.notes_save(chosen)
 
+    def sync_overview(self, remote="origin"):
+        return self._b.sync_overview(remote)
+
+    def sync_group_files(self, id, offset=0, limit=200):
+        return self._b.sync_group_files(id, offset, limit)
+
+    def sync_save_groups(self, ids, seen, sure=()):
+        return self._b.sync_save_groups(ids, seen, sure)
+
+    def sync_never(self, paths=(), group_ids=(), seen=None):
+        return self._b.sync_never(paths, group_ids, seen)
+
+    def sync_never_list(self):
+        return self._b.sync_never_list()
+
+    def sync_again(self, patterns):
+        return self._b.sync_again(patterns)
+
+    def auto_sync_state(self):
+        return self._b.auto_sync_state()
+
+    def auto_sync_set(self, schedule, notes, send_backlog=False, sure=False):
+        return self._b.auto_sync_set(schedule, notes, send_backlog, sure)
+
     def share_with_organization(self, organization, remote="origin"):
         return self._b.share_with_organization(organization, remote)
 
@@ -571,7 +595,7 @@ def launch_desktop(
         background_color="#05080e",
         resizable=True,
     )
-    backend.attach_backup_window(window)
+    backend.attach_backup_window(window, auto_sync=not measure_ready)
 
     ready_ok = False
 

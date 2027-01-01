@@ -236,7 +236,7 @@ class EntryPoints(unittest.TestCase):
 
     def test_version(self):
         r = self.run_main("--version")
-        self.assertEqual(json.loads(r.stdout)["version"], "2.0.0-rc.8")
+        self.assertEqual(json.loads(r.stdout)["version"], "2.0.0-rc.9")
 
     @unittest.skipUnless(os.name == "nt", "only Windows looks in the current folder first")
     def test_a_program_in_the_project_folder_is_never_started(self):
@@ -252,6 +252,16 @@ class EntryPoints(unittest.TestCase):
             for found in (git, gh):
                 self.assertTrue(found == "None" or Path(found).is_absolute() and Path(td).resolve() not in Path(found).resolve().parents, found)
             self.assertEqual(planted, "not started")
+
+    def test_an_empty_or_relative_place_in_the_search_path_is_left_out(self):
+        with tempfile.TemporaryDirectory() as td:
+            name = "aikb-planted.exe" if os.name == "nt" else "aikb-planted"
+            Path(td, name).write_text("#!/bin/sh\n"); Path(td, name).chmod(0o755)
+            for extra in ("", "."):
+                env = {**os.environ, "PYTHONPATH": str(APP), "PATH": os.environ["PATH"].rstrip(os.pathsep) + os.pathsep + extra}
+                r = subprocess.run([sys.executable, "-P", "-c", "import shutil, os, aikb_app; print(shutil.which('aikb-planted'), len(os.environ['PATH']) > 5)"],
+                                   cwd=td, capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual(r.stdout.split(), ["None", "True"], r.stderr)
 
     def test_a_git_found_through_the_current_folder_is_not_used(self):
         with mock.patch("shutil.which", return_value=os.path.join(".", "git.exe")):

@@ -61,8 +61,10 @@ def _run(*args):
     # gh answers with a token from the environment for whichever host is asked. Only what it stored for the host may be used.
     env = {k: v for k, v in os.environ.items() if k.upper() not in (*TOKENS, "GH_HOST")}
     try:
-        done = subprocess.run(args, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, stdin=subprocess.DEVNULL)
-        return done.stdout if done.returncode == 0 else ""
+        from aikb_app import record_sync
+
+        done = record_sync._run_command(args, cwd=None, env=env, timeout=10)
+        return done.stdout.decode("utf-8", errors="replace") if done.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
 

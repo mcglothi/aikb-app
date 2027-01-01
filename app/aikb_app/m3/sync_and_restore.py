@@ -92,7 +92,12 @@ def _git(
     }
     if extra_env:
         env.update(extra_env)
-    from aikb_app import filelock
+    from aikb_app import filelock, record_sync
+    if record_sync.background_git.get():
+        done = record_sync._Repo(cwd).run(*args, env=extra_env or {})
+        if check:
+            done.check_returncode()
+        return subprocess.CompletedProcess(done.args, done.returncode, os.fsdecode(done.stdout), os.fsdecode(done.stderr))
     git = filelock.git_executable()
     if not git:
         raise RuntimeError("Git isn't installed on this computer, so AIKB can't sync with a Git remote yet.")

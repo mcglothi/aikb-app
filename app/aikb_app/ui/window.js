@@ -204,6 +204,7 @@
   let guideOpen = ""; // the one whose lines are shown
   let harnessPlace = ""; // the one whose apps are shown, or "" for this computer
   let lastSyncSummary = "";
+  let lastSyncAt = null;
   let remoteOutput = "Enter a remote URL to validate without uploading anything.";
   let supportOutput = "Nothing yet.";
   let supportReady = false; // a report that is safe to share was made
@@ -829,7 +830,7 @@
         cls: "btn sm",
         type: "button",
         on: () => {
-          toastEl.hidden = true;
+          if (!actionBtnSpec.keepOpen) toastEl.hidden = true;
           actionBtnSpec.onClick();
         },
       }, actionBtnSpec.label));
@@ -1131,7 +1132,7 @@
     },
       iconSvg(icon),
       el("b", { text: label }),
-      count > 0 ? el("i", { text: String(count) }) : null,
+      count > 0 && !(targetView === "note" && hint) ? el("i", { text: String(count) }) : null,  // no room for both beside the name
       hint ? el("i", { text: hint }) : null,
       (targetView === "inbox" || targetView === "msg") && count > 0 || targetView === "note" && hint ? el("span", { cls: "pip", "aria-hidden": "true" }) : null
     );
@@ -1181,7 +1182,9 @@
         records.note_reviews ? { title: "Notes · suggestions from " + records.note_reviews + (records.note_reviews === 1 ? " note" : " notes") + " to review" } : null,
         records.note_reviews ? records.note_reviews + " to review" : "") : null,
       menuItem("bot", "Assistants", 0, "bot"),
-      menuItem("sync", "Sync and backup", 0, "sync"),
+      menuItem("sync", "Sync and backup", 0, "sync",
+        syncBehind ? { title: "AIKB has not synced for more than a day." } : null,
+        syncBehind ? "Sync overdue" : ""),
       el("div", { cls: "menu-gap" }),
       el("div", { cls: "menu-section-label menu-section-row" }, "Scopes",
         whenFree(el("button", { cls: "ic", type: "button", title: "Add a scope", "aria-label": "Add a scope", "data-focus": "scope-add", on: () => addScope() }, iconSvg("plus")))),
@@ -1465,13 +1468,18 @@
   }
 
   // What an assistant or a sync saved while the window was open
-  let seenMark = null, catching = false;
+  let seenMark = null, catching = false, syncBehind = false;
   async function catchUp() {
     if (catching) return;
     catching = true;
     try {
       const res = await recordApi().whats_new().catch(() => null);
-      if (res?.status !== "ok" || res.mark === seenMark || !calm()) return;
+      if (res?.status !== "ok") return;
+      if (syncBehind !== res.sync_behind) {
+        syncBehind = res.sync_behind;
+        drawMenuInPlace();
+      }
+      if (res.mark === seenMark || !calm()) return;
       if (view === "mem" && records.paged) return;  // more pages are open
       if (!await readQuietly()) return;
       if (view === "note" && !await loadNotesQuietly()) return;
@@ -1484,7 +1492,7 @@
   }
 
   async function watchNews() {
-    await Promise.all([catchUp(), loadFeedback()]);
+    await Promise.all([catchUp(), loadFeedback(), view === "sync" && !syncing ? readSyncOverview() : null]);
     setTimeout(watchNews, 3000);
   }
 
@@ -3748,7 +3756,7 @@
           noteReview = left.length ? { groups: left.map(group => ({
             ...withNoteEdits(group),
             message: byNote.get(group.id)?.get(undefined)?.message || group.message,
-          })), message: "You still have suggestions to review." } : null;
+          })), show: review.show, message: "You still have suggestions to review." } : null;
         }
       } else if (noteReview === review) noteReview = null;
       await loadNotes(false);
@@ -3763,47 +3771,62 @@
     const controls = [];
     let ticked = 0, total = 0;
     const save = actionBtn("Save selected", "", () => decideNoteReviewAll(review, false), "go", null, () => ticked > 0);
+    const flagged = (row) => row.status === "warn" || Boolean(row.problem);
+    const warned = review.groups.flatMap(group => group.rows).filter(flagged).length;
     function update() {
-      count.textContent = ticked + " of " + total + " selected";
+      const risky = review.groups.flatMap(group => group.rows).filter(row => row.checked && flagged(row)).length;
+      count.textContent = ticked + " of " + total + " selected" + (risky ? ", " + risky + " with a warning" : "");
       updateAvailability(save);
     }
-    function tickAll(safe) {
-      for (const group of controls) group.tick(safe, safe);
+    function tickAll(value, safeOnly) {
+      for (const group of controls) group.tick(value, safeOnly);
       update();
+    }
+    // Rows stay where they are while the person selects. They are sorted out again at the next choice here.
+    const show = el("select", { id: "note-review-show", cls: "field-select", "aria-label": "Show" },
+      ...[["all", "Show all"], ["left", "Show not selected"], ...(warned ? [["warned", "Show with a warning"]] : [])].map(([value, text]) => new Option(text, value)));
+    show.value = [...show.options].some(option => option.value === review.show) ? review.show : "all";
+    show.addEventListener("change", () => { review.show = show.value; filter(); });
+    const nothing = el("p", { cls: "muted", role: "status", hidden: true, text: "Nothing to show here. Choose “Show all” to see the others." });
+    const bulk = {
+      safe: actionBtn("Select all safe ones", "", () => tickAll(true, true)),
+      all: actionBtn("Select all", "", () => tickAll(true, false)),
+      none: actionBtn("Clear all", "", () => tickAll(false, false)),
+    };
+    bulk.safe.hidden = !warned;
+    function filter() {
+      let shown = 0;
+      for (const group of controls) shown += group.filter(show.value);
+      nothing.hidden = show.value === "all" || shown > 0;
+      bulk.all.textContent = show.value === "all" ? "Select all" : "Select all shown";
+      bulk.safe.textContent = show.value === "all" ? "Select all safe ones" : "Select safe ones shown";
+      bulk.none.textContent = show.value === "all" ? "Clear all" : "Clear all shown";
     }
     const panel = el("section", { cls: "steps", id: "note-review-all", "aria-labelledby": "note-review-all-title" },
       el("div", { cls: "note-review-bar" },
         el("h2", { id: "note-review-all-title", text: "Review all", tabindex: "-1", "data-focus": "note-review-all" }),
         count,
         el("div", { cls: "btn-row" },
-          actionBtn("Select all safe ones", "", () => tickAll(true)),
-          actionBtn("Clear all", "", () => tickAll(false)), save,
+          show, bulk.safe, bulk.all, bulk.none, save,
           actionBtn("Skip the rest", "", () => decideNoteReviewAll(review, true)),
           actionBtn("Back to notes", "", () => { noteReview = null; draw(noteReviewFocus()); }))));
     if (review.message) panel.append(el("p", { text: review.message }));
+    panel.append(nothing);
     for (const group of review.groups) {
-      const groupCheck = el("input", { type: "checkbox", on: () => {
-        const safe = rows.some(row => row.safe() && !row.check.disabled && !row.check.checked);  // a flagged line is only ticked by itself
-        control.tick(safe, safe);
-        update();
-      } });
       const rows = [];
-      function syncCheck() {
-        const enabled = rows.filter(row => !row.check.disabled);
-        groupCheck.disabled = !enabled.some(row => row.safe() || row.check.checked);
-        groupCheck.checked = enabled.length > 0 && enabled.every(row => row.check.checked);
-        groupCheck.indeterminate = !groupCheck.checked && enabled.some(row => row.check.checked);
-      }
-      const control = { tick(value, safeOnly) {
-        for (const row of rows) {
-          if (!row.check.disabled && (!safeOnly || row.safe())) row.set(value);
-        }
-        syncCheck();
-      } };
-      controls.push(control);
+      controls.push({
+        tick(value, safeOnly) {
+          for (const row of rows) if (!row.box.hidden && !row.check.disabled && (!safeOnly || row.safe())) row.set(value);
+        },
+        filter(kind) {
+          for (const row of rows) row.box.hidden = kind === "left" ? row.check.checked : kind === "warned" && !row.flagged();
+          const shown = rows.filter(row => !row.box.hidden).length;
+          section.hidden = kind !== "all" && !shown;
+          return shown;
+        },
+      });
       const section = el("section", { cls: "note-review-group" },
-        el("h3", {}, actionBtn(group.path, "", () => readNote({ path: group.path }))),
-        el("label", { cls: "check-inline" }, groupCheck, "Select this note", el("span", { cls: "sr-only", text: " " + group.path })));
+        el("h3", {}, actionBtn(group.path, "", () => readNote({ path: group.path }))));
       if (group.message || group.changed || group.interrupted || group.revision || !group.rows.length) {
         section.append(el("p", { cls: "muted", text: group.message || (group.changed ?
           "The note or the assistant’s access changed." : group.interrupted ? "The save was interrupted. Check your choices." :
@@ -3813,7 +3836,7 @@
         const check = el("input", { type: "checkbox", checked: !group.changed && row.checked,
           disabled: group.changed || !row.edited && ["blocked", "duplicate"].includes(row.status),
           "aria-label": "Save memory " + (index + 1) + " from " + group.path,
-          on: () => { set(check.checked); syncCheck(); update(); } });
+          on: () => { set(check.checked); update(); } });
         if (check.checked) ticked++;
         total++;
         let counted = check.checked;
@@ -3825,7 +3848,7 @@
           }
           check.checked = value;
         }
-        const reason = el("p", { cls: "muted", text: row.problem || [...row.reasons.map(recordReason), row.duplicate].filter(Boolean).join(" ") });
+        const reason = el("p", { cls: flagged(row) ? "note-warning" : "muted", text: row.problem || [...row.reasons.map(recordReason), row.duplicate].filter(Boolean).join(" ") });
         const summary = el("label", { cls: "note-review-text" }, check,
           el("span", {}, row.text || "Blocked suggestion", row.topic ? el("small", { cls: "muted", text: row.topic }) : null));
         const editor = el("div", { cls: "note-review-edit" });
@@ -3844,7 +3867,7 @@
             check.disabled = !row.text.trim() || !row.topic.trim();
             if (check.disabled) set(false);
             reason.textContent = "";
-            syncCheck();
+            reason.className = "muted";
             update();
           }
           text.addEventListener("input", change);
@@ -3855,12 +3878,13 @@
           if (focus) text.focus();
         }
         if (row.edited) edit(false);
-        section.append(el("div", { cls: "note-review-row" }, summary, editButton, editor, reason));
-        rows.push({ check, set, safe: () => row.status === "clean" && !row.edited && !row.problem });
+        const box = el("div", { cls: "note-review-row" }, summary, editButton, editor, reason);
+        section.append(box);
+        rows.push({ box, check, set, flagged: () => flagged(row), safe: () => row.status === "clean" && !row.edited && !row.problem });
       });
-      syncCheck();
       panel.append(section);
     }
+    filter();
     update();
     return panel;
   }
@@ -3948,7 +3972,7 @@
     if (review.interrupted) panel.append(el("p", { cls: "warn", text: "The save was interrupted. Review your choices before saving again." }));
     if (!review.rows.length) panel.append(el("p", { text: "The assistant found no memories to suggest." }));
     review.rows.forEach((row, index) => {
-      const reason = el("p", { cls: "muted", text: [...row.reasons.map(recordReason), row.duplicate].filter(Boolean).join(" ") });
+      const reason = el("p", { cls: row.status === "warn" ? "note-warning" : "muted", text: [...row.reasons.map(recordReason), row.duplicate].filter(Boolean).join(" ") });
       const check = el("input", { type: "checkbox", checked: row.checked, disabled: !row.edited && (row.status === "blocked" || row.status === "duplicate"),
         "aria-label": "Save memory " + (index + 1), on: () => { row.checked = check.checked; noteEdits.set(review.id, review); update(); } });
       const text = el("textarea", { cls: "field-textarea", rows: 2, maxlength: 1000, "aria-label": "Memory " + (index + 1) });
@@ -4163,7 +4187,7 @@
   let newerVersion = "", updateAsk = 0, canInstall = false;
   let updateAnswer = "", updateLooking = false;
   let updateJob = {}, updateVersion = "", updateStarting = false, updateCancelling = false, updateRestarting = false;
-  let updateStateAsked = false, updateCancelTurn = 0;
+  let updateStateAsked = false, updateCancelTurn = 0, updateInUse = [], updateTimer = 0;
 
   function updateWording() {
     for (const words of document.querySelectorAll("[data-update-wording]")) {
@@ -4217,7 +4241,7 @@
   }
 
   function updateInterrupted() {
-    return busy || syncing || undoWaits || folderRestart || notesAsk.childElementCount ||
+    return busy || syncing || undoWaits || folderRestart ||
       document.querySelector("dialog[open], #connect-card[aria-busy=true], .row-menu");
   }
 
@@ -4232,6 +4256,8 @@
       "Your unsaved text and changes will be lost.", "Restart AIKB"))) return;
     if (updateRestarting || updateInterrupted()) return;
     const focused = document.activeElement;
+    clearTimeout(updateTimer);
+    updateInUse = [];
     updateRestarting = true;
     mainEl.inert = menuEl.inert = true;
     showUpdate();
@@ -4259,10 +4285,32 @@
     const previousStep = updateJob.step;
     updateJob = res.step ? res : { step: "error", message: "AIKB could not find the update. Try again." };
     if (updateJob.step === "ready") updateJob.message = "";
+    updateInUse = res.in_use || [];
     showUpdate();
-    if (!$("updates-answer") && previousStep !== updateJob.step) announceToReader(updateWords());
+    if (!$("updates-answer") && previousStep !== updateJob.step) {
+      if (updateInUse.length) showToast(updateWords(), "ok");
+      else announceToReader(updateWords());
+    }
     if (updateRunning()) setTimeout(pollUpdate, 500);
+    else if (updateInUse.length) {
+      clearTimeout(updateTimer);
+      updateTimer = setTimeout(pollUpdate, 3000);
+    }
     else if (updateJob.step === "ready") restartUpdate(true);
+  }
+
+  // The button says "Update now anyway" while assistants are at work. Otherwise they may have started since the last look.
+  function restartClicked() {
+    if (updateInUse.length) return restartUpdate(false);
+    return recordApi().updates_install_state().catch(() => null).then(res => {
+      if (updateJob.step !== "ready") return;
+      if (!res?.in_use?.length) return restartUpdate(false);
+      updateInUse = res.in_use;
+      updateJob.message = "";
+      showUpdate();
+      clearTimeout(updateTimer);
+      updateTimer = setTimeout(pollUpdate, 3000);
+    });
   }
 
   async function installUpdate() {
@@ -4283,6 +4331,8 @@
   async function cancelUpdate() {
     const ready = updateJob.step === "ready";
     if (updateCancelling || updateRestarting || !ready && !updateRunning()) return;
+    clearTimeout(updateTimer);
+    updateInUse = [];
     updateCancelling = true;
     updateCancelTurn++;
     showUpdate();
@@ -4307,7 +4357,9 @@
     switch (updateJob.step) {
       case "download": return "Downloading AIKB " + updateVersion;
       case "check": return "Checking the download";
-      case "ready": return updateJob.message || (/Win/.test(navigator.platform)
+      case "ready": return updateJob.message || (updateInUse.length ? new Intl.ListFormat("en").format(updateInUse) +
+        (updateInUse.length > 1 ? " are using AIKB right now. AIKB updates when they are finished."
+          : " is using AIKB right now. AIKB updates when it is finished.") : /Win/.test(navigator.platform)
         ? "AIKB will close and reopen. The update can take about a minute."
         : "The update is ready. AIKB closes and opens again.");
       case "error":
@@ -4339,6 +4391,7 @@
     part("cancel").disabled = updateCancelling || updateRestarting;
     part("restart").hidden = !ready;
     part("restart").disabled = updateRestarting;
+    part("restart").textContent = updateInUse.length ? "Update now anyway" : "Restart AIKB";
     const progress = part("progress");
     progress.hidden = !running;
     const label = part("progress-label");
@@ -4386,7 +4439,7 @@
           }
         }),
         button("cancel", "Cancel", cancelUpdate),
-        button("restart", "Restart AIKB", () => restartUpdate(false), true)),
+        button("restart", "Restart AIKB", restartClicked, true)),
       el("p", { cls: "muted", id: "updates-answer", role: "status", "aria-live": "polite" }),
       el("label", { cls: "muted", id: "updates-progress-label", for: "updates-progress" }),
       " ", el("progress", { id: "updates-progress", "aria-labelledby": "updates-answer" }));
@@ -5654,37 +5707,8 @@
   // View: Sync and backup
   // --------------------------------------------------------------------------
 
-  function syncStateLine() {
-    const gr = records.git_remote || {};
-    const gitAvail = gr.git_available !== undefined ? gr.git_available : Boolean(STATE && STATE.git_setup && STATE.git_setup.available);
-    const parts = [];
-    if (!gitAvail) {
-      parts.push("Your memories are only on this computer. Backups work without Git.");
-    } else if (!gr.has_repo) {
-      parts.push("Your memories are only on this computer.");
-    } else if (!gr.has_remote) {
-      parts.push("Your memories are only on this computer.");
-    } else {
-      parts.push("Connected to your repository.");
-    }
-    if (STATE && STATE.cloud_sync && STATE.cloud_sync.detected) {
-      parts.push("This folder is inside a cloud folder such as OneDrive or iCloud, so AIKB does not upload from it.");
-    }
-    if (lastSyncSummary) {
-      parts.push("Last sync: " + lastSyncSummary);
-    }
-    return parts.join(" ");
-  }
-
-  // Connect this AIKB to a private repository. Nothing is asked of GitHub until the person clicks.
   let connectOpen = false;
   let syncing = false;
-  const notesAsk = el("div", { id: "notes-ask" });  // one for good: an open question is still there after a look at another screen
-  const setSyncing = (on) => {
-    syncing = on;
-    const pressed = document.getElementById("btn-sync");  // the screen may have been drawn again since
-    if (pressed) pressed.disabled = on;
-  };
 
   function connectCard() {
     const gr = records.git_remote || {};
@@ -5704,9 +5728,12 @@
 
     async function connected(res) {
       if (!res.connected) return say(res.message, true);
+      const turned = await recordApi().auto_sync_set("15min", "send", false, true).catch(() => null);  // the card said so
+      if (turned?.consent) autoSync = turned;
       const fine = res.status === "synced";
       syncOutput = recordSyncText(res);
-      lastSyncSummary = res.message || "";
+      lastSyncSummary = fine ? "Finished." : "Could not finish.";
+      lastSyncAt = new Date();
       connectOpen = false;
       showToast(fine ? "Connected. Your memories are in your private repository." : "Connected, but not everything was uploaded. See the messages below.", fine ? "ok" : "warn");
       await refreshOverview(false);
@@ -5786,7 +5813,7 @@
     }
 
     put(card, el("h2", { text: "Only on this computer" }),
-      el("p", { cls: "muted", text: "There is one copy of your memories, and it is here. A private repository keeps a second copy and brings them to your other computers. You can do this at any time." }));
+      el("p", { cls: "muted", text: "There is one copy of your memories, and it is here. A private repository keeps a second copy and brings them to your other computers. AIKB then syncs by itself every 15 minutes while it is open, and you can change that here. You can do this at any time." }));
     if (gr.git_available === false) {
       const mac = STATE && STATE.git_setup && STATE.git_setup.system === "Darwin";
       put(card, el("p", { text: mac ? "This needs Git, which Apple provides for free." : ((STATE && STATE.git_setup && STATE.git_setup.guidance) || "This needs Git.") }),
@@ -5819,56 +5846,476 @@
     draw();
   }
 
-  // The person's own changed notes, shown before a sync. Resolves to true to go on, false to stop.
-  function askAboutNotes(place, res) {
-    const CHANGES = { new: "new", edited: "edited", removed: "removed" };
-    const PROBLEMS = { secret: "may contain a password or key", large: "too large to check for passwords" };
-    const boxes = [];
-    const row = (one) => {
-      const box = el("input", { type: "checkbox", checked: !res.first && one.kind === "note" && !one.problem, disabled: Boolean(one.problem && res.refuse) });
-      boxes.push([box, one]);
-      return el("label", { cls: "note-row" }, box, el("span", { cls: "note-path", text: one.path }),
-        el("span", { cls: "muted", text: CHANGES[one.change] }),
-        one.problem ? el("span", { cls: "note-problem", text: PROBLEMS[one.problem] }) : null);
-    };
-    const notes = res.files.filter((one) => one.kind === "note"), others = res.files.filter((one) => one.kind !== "note");
-    return new Promise((resolve) => {
-      const out = el("p", { cls: "connect-note", role: "status", "aria-live": "polite" });
-      const save = el("button", { cls: "btn go", type: "button", on: async () => {
-        const chosen = boxes.filter(([box]) => box.checked).map(([, one]) => ({ path: one.path, blob: one.blob }));
-        save.disabled = true;
-        const done = await recordApi().notes_save(chosen).catch(() => ({ message: "That did not work. Your notes are as they were." }));
-        if (done.status === "ok") { place.replaceChildren(); return resolve(true); }
-        const again = done.status === "notes_changed" ? await recordApi().notes_look().catch(() => ({})) : {};
-        if (again.status === "ok") {  // the message comes with the new list, so the old one cannot be pressed again
-          resolve(askAboutNotes(place, again));
-          return place.prepend(el("p", { cls: "connect-note bad", role: "status", text: done.message }));
+  const syncSections = [
+    ["Needs your decision", ["secret", "unchecked", "unknown_folder"]],
+    ["Ready to sync", ["ready"]],
+    ["Only on this computer", ["tool_files", "too_large", "git_only"]],
+    ["Deleted here", ["removed"]],
+  ];
+  const syncReasons = {
+    secret: "May contain a password or key.",
+    unchecked: "AIKB could not check this file for passwords.",
+    unknown_folder: "Not notes. Should they be in your private copy too?",
+    ready: "Ready to send to your private copy.",
+    tool_files: "Downloaded or generated program files.",
+    too_large: "Too large to sync.",
+    git_only: "AIKB cannot sync these changes from this window.",
+    removed: "Deleted on this computer.",
+    unreadable: "AIKB could not read this file.",
+  };
+
+  let syncOverview = null, readingSync = false, autoSync = null;
+  const autoSchedules = [["15min", "Every 15 minutes"], ["hour", "Every hour"], ["day", "Every day"], ["off", "Only when I select Sync now"]];
+  let syncUpload = true, syncRemote = "origin", checkedSyncRemote = null;
+  let autoDraft = {}, shownSyncGroups = null;
+  let syncSkipped = [], neverOpen = false, neverPage = 0;
+  let neverList = null;
+  const syncSelections = new Map(), syncFilePages = new Map();
+  const filePageSize = 200;
+  const fileCount = (n) => n.toLocaleString() + (n === 1 ? " file" : " files");
+  const canSaveGroup = (g) => !["git_only", "too_large"].includes(g.reason) &&
+    !(g.reason === "secret" && syncOverview.refuse);
+  const canNeverGroup = (g) => g.changes.new > 0;
+  const selectedSyncGroups = () => drawnSyncGroups.filter(g => syncSelections.get(g.id));
+  let drawnSyncGroups = [];
+
+  // Only what the answer changes: a sign-in or an address in the card above must stay as it is.
+  function showSyncOverview() {
+    if (view !== "sync" || !$("sync-groups")) return;
+    $("sync-state-line").textContent = syncStateLine();
+    mainEl.querySelector(".sync-places")?.replaceWith(drawSyncPlaces());
+    const card = $("auto-sync");
+    const status = $("auto-sync-status");
+    if (status && autoSync && card.dataset.schedule === autoSync.schedule && card.dataset.consent === String(autoSync.consent)) {
+      if (status.dataset.state !== JSON.stringify(autoSync) && !status.contains(document.activeElement)) status.replaceWith(drawAutoSyncStatus());
+    } else if (!card?.contains(document.activeElement)) {
+      card?.replaceWith(drawAutoSync());
+    }
+    const groups = $("sync-groups");
+    const snapshot = JSON.stringify(syncOverview);
+    if ((groups.dataset.reading || shownSyncGroups !== snapshot) &&
+        !groups.contains(document.activeElement) && !document.querySelector("dialog[open]")) {
+      groups.replaceWith(drawSyncGroups());
+      shownSyncGroups = snapshot;
+    }
+    $("btn-sync").disabled = !(records.git_remote || {}).has_remote || syncing || syncOverview?.status !== "ok";
+  }
+
+  async function readSyncOverview(redraw = true) {
+    if (readingSync) return;
+    const remote = syncRemote;
+    readingSync = true;
+    try {
+      [syncOverview, autoSync] = await Promise.all([recordApi().sync_overview(remote), recordApi().auto_sync_state().catch(() => null)]);
+      checkedSyncRemote = remote;
+      if (syncOverview.status === "ok") {
+        const ids = new Set(syncOverview.groups.map(g => g.id));
+        for (const id of syncSelections.keys()) if (!ids.has(id)) syncSelections.delete(id);
+        for (const id of syncFilePages.keys()) if (!ids.has(id)) syncFilePages.delete(id);
+        for (const group of syncOverview.groups) {
+          if (!syncSelections.has(group.id)) syncSelections.set(group.id, group.reason === "ready" && !syncOverview.first);
         }
-        save.disabled = false;
-        out.textContent = done.message;
-        out.classList.add("bad");
-      } });
-      const all = (on) => { for (const [box, one] of boxes) box.checked = on && !box.disabled && one.kind === "note" && !one.problem; count(); };
-      const count = () => {
-        const n = boxes.filter(([box]) => box.checked).length;
-        save.textContent = n ? "Save " + n + (n === 1 ? " file" : " files") + " and sync" : "Sync without these";
-      };
-      fill(place, el("div", { cls: "notes-ask", role: "group", "aria-label": "Your changed notes" },
-        el("h3", { text: notes.length ? "Sync your changed notes too?" : "Sync your changed files too?" }),
-        res.first ? el("p", { cls: "banner warn", text: (res.files.length + res.more).toLocaleString() + " files were changed or added since the last save. Some may have waited here since before AIKB 2.0, so nothing is selected yet." }) : null,
-        el("p", { cls: "muted", text: "The files you select are saved and go to your repository, and from there to your other computers. The rest stay only here." }),
-        notes.length > 1 ? el("div", { cls: "btn-row" }, el("span", { cls: "muted", text: notes.length + " notes" }),
-          el("button", { cls: "btn sm", type: "button", on: () => all(true) }, "Select all notes"), el("button", { cls: "btn sm", type: "button", on: () => all(false) }, "Clear all")) : null,
-        el("div", { cls: "note-list" }, ...notes.map(row)),
-        others.length ? el("details", { cls: "card-details", open: !notes.length }, el("summary", { text: others.length + (others.length === 1 ? " other file" : " other files") }),
-          el("div", { cls: "details-body note-list" }, ...others.map(row))) : null,
-        res.more ? el("p", { cls: "muted", text: "There are " + res.more + " more. They are listed the next time you sync." }) : null,
-        res.left.length ? el("p", { cls: "muted", text: "Not listed, because only Git can finish them: " + res.left.slice(0, 5).join(", ") + (res.left.length > 5 ? " and " + (res.left.length - 5) + " more" : "") }) : null,
-        el("div", { cls: "btn-row" }, save, el("button", { cls: "btn", type: "button", on: () => { place.replaceChildren(); resolve(false); } }, "Cancel")), out));
-      for (const [box] of boxes) box.addEventListener("change", count);
-      count();
-      save.focus();
+      }
+      neverList = null;
+    } catch {
+      syncOverview = { status: "error", message: "AIKB could not check which notes are waiting." };
+    } finally {
+      readingSync = false;
+      if (redraw) showSyncOverview();
+    }
+  }
+
+  function syncStateLine() {
+    if (!(records.git_remote || {}).has_remote) return "Your memories are only on this computer.";
+    if (readingSync || syncOverview?.status !== "ok") return "AIKB has a connected copy.";
+    const waiting = syncOverview.groups.filter(g => g.kind === "note");
+    const here = waiting.filter(g => g.reason !== "removed").reduce((count, g) => count + g.count, syncOverview.left_out);
+    if (syncOverview.safe && checkedSyncRemote === syncRemote) {
+      return "Your memories and notes are safe in your private copy.";
+    }
+    if (here) return here.toLocaleString() + (here === 1 ? " note has" : " notes have") + " changes that are only on this computer.";
+    if (waiting.length) return "Some notes were deleted here.";
+    if (syncOverview.left_out) return syncOverview.left_out.toLocaleString() + (syncOverview.left_out === 1 ? " note is" : " notes are") + " left out of the sync.";
+    if (syncOverview.never_count) return "Some files are set to stay on this computer.";
+    return "AIKB found no notes waiting to sync.";
+  }
+
+  function skippedWords(items) {
+    return items.map(item => item.path + " — " + (item.message || syncReasons[item.reason] || "AIKB could not use this file.")).join("\n");
+  }
+
+  function syncResultWords(saved, skipped) {
+    return (saved ? fileCount(saved) + " saved for sync." : "No files saved.") +
+      (skipped.length ? " " + fileCount(skipped.length) + " skipped. See Files skipped." : "");
+  }
+
+  async function saveSyncGroups(groups) {
+    const risks = groups.filter(g => ["secret", "unchecked"].includes(g.reason));
+    if (risks.length && !await recordConfirm("Sync these files anyway?",
+      risks.map(g => syncGroupTitle(g) + " · " + fileCount(g.count) + ". " + syncReasons[g.reason]).join("\n") +
+      "\n\nAnyone with access to your private copy could read them.", "Sync anyway")) return null;
+    const ids = groups.map(g => g.id);
+    const res = await recordApi().sync_save_groups(ids, Object.fromEntries(groups.map(group => [group.id, group.seen])));
+    if (res.status !== "ok") {
+      showToast(res.message || (res.status === "notes_changed" ? "The files changed. Look at the updated groups." : "AIKB could not save those files."), "warn");
+      return null;
+    }
+    let saved = res.saved;
+    syncSkipped = res.skipped;
+    if (res.retry_seen) {
+      const risks = res.skipped.filter(item => ["secret", "unchecked"].includes(item.reason));
+      if (await recordConfirm("Sync the skipped files anyway?",
+        skippedWords(risks) + "\n\nAnyone with access to your private copy could read them.", "Sync anyway")) {
+        const again = await recordApi().sync_save_groups(Object.keys(res.retry_seen), res.retry_seen, risks.map(item => item.path));
+        if (again.status !== "ok") {
+          showToast(syncResultWords(saved, syncSkipped) + " " + (again.message || "AIKB could not save the skipped files."), "warn");
+          return null;
+        }
+        saved += again.saved;
+        syncSkipped = again.skipped;
+      }
+    }
+    return syncResultWords(saved, syncSkipped);
+  }
+
+  async function runSyncAction(action) {
+    while (readingSync && !syncing) await new Promise(resolve => setTimeout(resolve, 50));
+    if (syncing) return;
+    const focus = document.activeElement;
+    syncing = true;
+    const actions = [...mainEl.querySelectorAll("#sync-groups button, #btn-sync")].filter(button => !button.disabled);
+    actions.forEach(button => button.disabled = true);
+    try {
+      const result = await action();
+      await readSyncOverview(false);
+      return result;
+    } catch {
+      showToast("AIKB could not finish that action. Try again.", "err");
+      await readSyncOverview(false);
+    } finally {
+      syncing = false;
+      actions.forEach(button => button.disabled = false);
+      if (view === "sync") {
+        if ((records.git_remote || {}).has_remote) draw();
+        else showSyncOverview();
+        const next = focus.id && $(focus.id);
+        if (next && !next.disabled) next.focus({ preventScroll: true });
+        else (mainEl.querySelector("#btn-sync:not(:disabled)") || $("sync-groups")).focus({ preventScroll: true });
+      }
+    }
+  }
+
+  async function syncAgain(patterns, undo = false) {
+    if (undo) {
+      while (syncing || readingSync) await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return runSyncAction(async () => {
+      const retry = undo ? { label: "Undo", keepOpen: true, onClick: () => syncAgain(patterns, true) } : null;
+      const res = await recordApi().sync_again(patterns).catch(() => ({}));
+      showToast(res.status === "ok" ? "These files can be selected for sync again." :
+        res.message || "AIKB could not change the Never sync list.", res.status === "ok" ? "ok" : "warn",
+        null, res.status === "ok" ? null : retry);
     });
+  }
+
+  async function neverSyncGroups(groups) {
+    const shown = Object.fromEntries(groups.map(group => [group.id, group.seen]));
+    const res = await runSyncAction(async () => {
+      const result = await recordApi().sync_never([], groups.map(g => g.id), shown);
+      if (result.status === "ok") syncSkipped = result.skipped;
+      return result;
+    });
+    if (!res) return;
+    if (res.status !== "ok") return showToast(res.message || "AIKB could not change the Never sync list.", "warn");
+    const undo = res.patterns.length ? { label: "Undo", keepOpen: true, onClick: () => syncAgain(res.patterns, true) } : null;
+    const message = undo ? "Never sync choice saved on this computer." : "No Never sync choices were added.";
+    showToast(message + (res.skipped.length ? " See Files skipped." : ""), res.skipped.length || !undo ? "warn" : "ok", null, undo);
+  }
+
+  function uploadSyncGroups(groups) {
+    return runSyncAction(async () => {
+      const message = await saveSyncGroups(groups);
+      if (message) await syncNow(message);
+    });
+  }
+
+  function syncGroupTitle(group) {
+    return group.title || "Top folder";
+  }
+
+  function drawSyncGroup(group, updateBulk) {
+    const id = group.id;
+    const box = el("input", { type: "checkbox", checked: syncSelections.get(id),
+      "data-sync-group": id, "aria-label": "Select " + syncGroupTitle(group) + ", " + fileCount(group.count) + " " + syncReasons[group.reason] });
+    box.addEventListener("change", () => { syncSelections.set(id, box.checked); updateBulk(); });
+    const list = el("div", { cls: "sync-files", "aria-live": "polite" });
+    const files = el("details", { cls: "sync-file-details", open: syncFilePages.has(id) },
+      el("summary", { text: "Show files", "data-focus": id + "-files" }), list);
+    async function load(offset, moveFocus) {
+      syncFilePages.set(id, offset);
+      fill(list, el("p", { cls: "muted", text: "Reading files…" }));
+      const res = await recordApi().sync_group_files(id, offset, filePageSize).catch(() => ({}));
+      if (res.status !== "ok") {
+        return fill(list, el("p", { text: res.message || "AIKB could not read this list." }),
+          actionBtn("Try again", "", () => load(offset, true)));
+      }
+      if (offset && offset >= res.total) return load(0, moveFocus);
+      const range = el("p", { tabindex: "-1", cls: "muted",
+        text: res.total ? (offset + 1).toLocaleString() + "–" + (offset + res.files.length).toLocaleString() + " of " + fileCount(res.total) :
+          "This group changed. Open Sync and backup again to see the latest groups." });
+      fill(list, range, el("ul", {}, ...res.files.map(path => el("li", { text: path }))),
+        el("div", { cls: "btn-row" },
+          offset ? actionBtn("Previous files", "", () => load(offset - filePageSize, true), "sm") : null,
+          offset + filePageSize < res.total ? actionBtn("Next files", "", () => load(offset + filePageSize, true), "sm") : null));
+      if (moveFocus) range.focus();
+    }
+    // A restored open attribute can also queue a toggle event.
+    let opened = files.open;
+    files.addEventListener("toggle", () => {
+      if (opened === files.open) return;
+      opened = files.open;
+      if (opened) load(0, false);
+      else syncFilePages.delete(id);
+    });
+    if (opened) load(syncFilePages.get(id), false);
+
+    const save = (label) => actionBtn(label, "", () => uploadSyncGroups([group]), "", { disabled: syncing || !(records.git_remote || {}).has_remote });
+    const never = (label) => canNeverGroup(group) ? actionBtn(label, "", () => neverSyncGroups([group]), "", { disabled: syncing }) : null;
+    const reviewFirst = group.reason === "secret" || group.reason === "unchecked";
+    const allNamed = group.count <= group.sample.length;  // the row already says everything the list would
+    const inside = (path) => group.title && path.startsWith(group.title + "/") ? path.slice(group.title.length + 1) : path;
+    const names = group.reason === "tool_files" ? "" : group.sample.map(inside).join(", ") + (allNamed ? "" : " and more");
+    const alone = ["ready", "removed"].includes(group.reason);  // their section says it once for all of them
+    return el("div", { cls: "sync-group" },
+      el("div", { cls: "sync-row" },
+        el("label", { cls: "check-inline" }, box,
+          el("span", { cls: "sync-what" },
+            el("strong", { text: syncGroupTitle(group) }),
+            el("span", { cls: "muted", text: fileCount(group.count) + (group.bytes < 1048576 ? "" :
+              " · " + (group.bytes / 1048576).toLocaleString(undefined, { maximumFractionDigits: 0 }) + " MB") }),
+            el("span", { cls: "sync-why" }, alone ? null : el("span", { text: syncReasons[group.reason] + " " }),
+              el("span", { cls: "muted", text: names })))),
+        el("div", { cls: "btn-row" },
+          group.reason === "tool_files" ? never("Never sync this folder") : null,
+          group.reason === "unknown_folder" ? save("Sync") : null,
+          group.reason !== "tool_files" ? never("Never sync") : null,
+          reviewFirst && canSaveGroup(group) ? save("Sync anyway") : null)),
+      allNamed ? null : files);
+  }
+
+  async function setAutoSync(schedule, notes) {
+    const res = await recordApi().auto_sync_set(schedule, notes, false, true).catch(() => ({}));
+    const fine = ["ok", "paused", "behind"].includes(res.status);
+    if (fine) { autoSync = res; autoDraft = {}; }
+    showToast(!fine ? res.message || "AIKB could not change this. Try again." :
+      schedule === "off" ? "AIKB syncs only when you select Sync now." : "Automatic sync is on.", fine ? "ok" : "warn");
+    $("auto-sync")?.replaceWith(drawAutoSync());
+    return fine;
+  }
+
+  function drawAutoSync() {
+    const card = el("section", { cls: "card", id: "auto-sync" }, el("h2", { text: "When AIKB syncs" }));
+    if (!autoSync) return put(card, el("p", { cls: "muted", text: "Checking…" })), card;
+    card.dataset.schedule = autoSync.schedule;
+    card.dataset.consent = String(autoSync.consent);
+    const on = autoSync.consent && autoSync.schedule !== "off";
+    const pick = (id, choices, value) => {
+      const field = el("select", { id, cls: "field-select" }, ...choices.map(([key, text]) => new Option(text, key)));
+      field.value = value;
+      return field;
+    };
+    const when = pick("auto-sync-when", on || autoSync.schedule === "off" && autoSync.consent ? autoSchedules : autoSchedules.slice(0, 3), autoDraft.schedule || autoSync.schedule);
+    const notes = pick("auto-sync-notes", [["send", "Send new and changed notes"], ["ask", "Leave notes for me to select"]], autoDraft.notes || autoSync.notes);
+    if (!autoSync.consent) {
+      put(card, el("p", { text: "AIKB can sync by itself, so your private copy and your other computers stay up to date." }));
+      for (const field of [when, notes]) field.addEventListener("change", () => {
+        autoDraft = { schedule: when.value, notes: notes.value };
+      });
+    }
+    else for (const field of [when, notes]) field.addEventListener("change", async () => {
+      if (!await setAutoSync(when.value, notes.value)) $("auto-sync")?.replaceWith(drawAutoSync());
+    });
+    put(card, el("div", { cls: "field-grid" },
+      el("div", {}, el("label", { cls: "field-label", for: "auto-sync-when", text: "How often" }), when),
+      el("div", {}, el("label", { cls: "field-label", for: "auto-sync-notes", text: "Notes" }), notes)));
+    put(card, drawAutoSyncStatus());
+    put(card, el("p", { cls: "muted", text: "This works while AIKB is open. AIKB checks each time that your copy is still private. It leaves these for you: files that may contain a password, files that are not notes, many deleted notes at once, and notes changed on two computers. Notes that are waiting when you turn it on also stay until you send them." }));
+    if (!autoSync.consent) put(card, el("div", { cls: "btn-row" }, actionBtn("Turn on automatic sync", "", () => setAutoSync(when.value, notes.value), "go", { id: "auto-sync-on" })));
+    return card;
+  }
+
+  function drawAutoSyncStatus() {
+    const status = el("div", { id: "auto-sync-status" });
+    status.dataset.state = JSON.stringify(autoSync);
+    if (!autoSync.consent || autoSync.schedule === "off") return status;
+    const at = (seconds) => new Date(seconds * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    if (autoSync.paused_reason) put(status, el("p", { cls: "banner warn", role: "status",
+      text: "Automatic sync is paused. " + (autoSync.waits[0]?.message || "Select Sync now to see why.") }),
+      autoSync.paused_reason === "changed" ? actionBtn("Use automatic sync here", "", () =>
+        setAutoSync($("auto-sync-when").value, $("auto-sync-notes").value)) : null);
+    else if (autoSync.behind) put(status, el("p", { cls: "banner warn", role: "status",
+      text: "AIKB has not synced for more than a day. Select Sync now to see why." }));
+    const held = autoSync.paused_reason ? autoSync.waits : autoSync.waits.filter(w => ["secret", "many_removed"].includes(w.reason));
+    for (const wait of held) {
+      if (!wait.paths.length) continue;
+      if (wait.paths.length > 5) {
+        put(status, el("details", { cls: "card-details" },
+          el("summary", { text: wait.message + " " + fileCount(wait.count) }),
+          el("ul", {}, ...wait.paths.map(path => el("li", { text: path })))));
+      } else {
+        put(status, el("p", { text: wait.message + " " + wait.paths.join(", ") + (wait.count > wait.paths.length ? " and more" : "") }));
+      }
+    }
+    put(status, el("p", { cls: "muted", text: [autoSync.last_success ? "Last automatic sync: " + at(autoSync.last_success) + "." : "",
+      autoSync.next_run && !autoSync.paused_reason ? "Next: " + at(autoSync.next_run) + "." : ""].filter(Boolean).join(" ") }));
+    return status;
+  }
+
+  // Where things are, in words that need no knowledge of Git.
+  function drawSyncPlaces() {
+    const ready = !readingSync && syncOverview?.status === "ok";
+    const waiting = ready ? syncOverview.groups.filter(g => g.kind === "note").reduce((count, g) => count + g.count, 0) : 0;
+    const place = (title, text) => el("div", { cls: "sync-place" }, el("strong", { text: title }), el("span", { cls: "muted", text }));
+    const many = (n, word) => n.toLocaleString() + " " + word + (n === 1 ? "" : "s");
+    return el("div", { cls: "sync-places" },
+      place("This computer", (records.active_count || 0).toLocaleString() + (records.active_count === 1 ? " memory" : " memories") +
+        (noteList.total ? " and " + many(noteList.total, "note") : "")),
+      place("Your private copy", !ready ? "Checking…" : waiting ? many(waiting, "note change") + " not there yet" : "No note changes waiting"),
+      place("Your other computers", "Get changes at their next sync"));
+  }
+
+  function drawNeverSynced() {
+    const body = el("div", { cls: "details-body" });
+    const details = el("details", { cls: "card-details", id: "sync-never-list", open: neverOpen },
+      el("summary", { text: "Never synced on this computer", "data-focus": "sync-never-summary" }), body);
+    let loading = false;
+    async function showList() {
+      if (loading) return;
+      if (!neverList) {
+        loading = true;
+        fill(body, el("p", { text: "Reading the Never sync list…" }));
+        const res = await recordApi().sync_never_list().catch(() => ({}));
+        loading = false;
+        if (!body.isConnected) return;
+        if (res.status !== "ok") return fill(body, el("p", { text: res.message || "AIKB could not read this list." }),
+          actionBtn("Try again", "", showList));
+        neverList = res.patterns;
+      }
+      neverPage = Math.min(neverPage, Math.max(0, Math.ceil(neverList.length / filePageSize) - 1));
+      const start = neverPage * filePageSize;
+      fill(body, ...neverList.slice(start, start + filePageSize).map(pattern => el("div", { cls: "sync-never-entry" },
+          el("span", { text: pattern.replace(/^\//, "").replace(/\\(.)/g, "$1") }),
+          actionBtn("Sync again", "", () => syncAgain([pattern]), "sm", { disabled: syncing }))),
+        el("div", { cls: "btn-row" },
+          start ? actionBtn("Previous entries", "", () => { neverPage--; showList(); details.firstChild.focus(); }, "sm") : null,
+          start + filePageSize < neverList.length ? actionBtn("Next entries", "", () => { neverPage++; showList(); details.firstChild.focus(); }, "sm") : null));
+    }
+    details.addEventListener("toggle", () => {
+      neverOpen = details.open;
+      if (neverOpen) showList();
+    });
+    return details;
+  }
+
+  function drawSyncGroups() {
+    const panel = el("div", { id: "sync-groups", tabindex: "-1" });
+    if (readingSync || !syncOverview) {
+      panel.dataset.reading = "yes";
+      put(panel, el("p", { cls: "muted", role: "status", text: "Checking which notes and files are waiting…" }));
+      return panel;
+    }
+    if (syncSkipped.length) put(panel, el("div", { cls: "card" },
+      el("h2", { text: "Files skipped" }), el("pre", { cls: "sync-skipped", text: skippedWords(syncSkipped) })));
+    if (syncOverview.status !== "ok") {
+      drawnSyncGroups = [];
+      put(panel, el("p", { role: "status", text: syncOverview.message || "AIKB could not check which notes are waiting." }),
+        actionBtn("Try again", "", readSyncOverview));
+      return panel;
+    }
+
+    const boxes = [];
+    const save = actionBtn("Sync selected", "", () => uploadSyncGroups(selectedSyncGroups().filter(canSaveGroup)));
+    const never = actionBtn("Never sync selected", "", () => neverSyncGroups(selectedSyncGroups().filter(canNeverGroup)));
+    const all = actionBtn("Select all", "", () => {
+      const select = boxes.some(box => !box.checked);
+      for (const box of boxes) {
+        box.checked = select;
+        syncSelections.set(box.dataset.syncGroup, select);
+      }
+      updateBulk();
+    });
+    function updateBulk() {
+      const selected = selectedSyncGroups();
+      save.disabled = syncing || !(records.git_remote || {}).has_remote || !selected.some(canSaveGroup);
+      never.disabled = syncing || !selected.some(canNeverGroup);
+      all.disabled = syncing;
+      all.textContent = selected.length === boxes.length ? "Clear selection" : "Select all";
+    }
+    drawnSyncGroups = syncOverview.groups.map(group => ({ ...group, seen: syncOverview.seen[group.id] }));
+    if (drawnSyncGroups.length) put(panel,
+      syncOverview.first ? el("p", { cls: "banner warn", text: "Some notes may have been waiting here for a while. Select the groups you want to sync." }) : null,
+      el("div", { cls: "btn-row sync-bulk" }, all, save, never));
+    for (const [title, reasons] of syncSections) {
+      const groups = drawnSyncGroups.filter(group => reasons.includes(group.reason));
+      if (!groups.length && !(title === "Only on this computer" && (syncOverview.never_rules || syncOverview.left_out))) continue;
+      const card = el("section", { cls: "card sync-section" }, el("h2", { text: title }),
+        title === "Ready to sync" ? el("p", { cls: "muted", text: "New and changed notes. Sync now sends the selected ones." }) :
+          title === "Deleted here" ? el("p", { cls: "muted", text: "Select them to delete them on your other computers too. Older versions stay in your history." }) : null);
+      for (const group of groups) {
+        const row = drawSyncGroup(group, updateBulk);
+        boxes.push(row.querySelector("input"));
+        put(card, row);
+      }
+      if (title === "Only on this computer" && syncOverview.left_out) {
+        put(card, el("p", { text: syncOverview.left_out.toLocaleString() + (syncOverview.left_out === 1 ? " note stays" : " notes stay") +
+          " here because of a rule in the file .gitignore. Assistants can still find " + (syncOverview.left_out === 1 ? "it." : "them.") }),
+          el("p", { cls: "muted", text: syncOverview.left_out_sample.join(", ") }));
+      }
+      if (title === "Only on this computer" && syncOverview.never_rules) {
+        put(card, el("p", { cls: "muted", text: syncOverview.never_count ?
+          fileCount(syncOverview.never_count) + " stay here because you chose Never sync." :
+          "Your Never sync choices are kept on this computer." }), drawNeverSynced());
+      }
+      put(panel, card);
+    }
+    updateBulk();
+    return panel;
+  }
+
+  async function syncNow(saved = "", upload = syncUpload) {
+    const remote = syncRemote;
+    const showOutput = () => {
+      const place = $("sync-output");
+      if (place) { place.hidden = false; place.textContent = syncOutput; }
+    };
+    syncOutput = "Syncing…";
+    showOutput();
+    try {
+      let res = await recordApi().sync_committed(remote, upload, false);
+      if (res.organization && await recordConfirm(
+        "Everyone at " + res.organization + " may be able to read this",
+        res.message + " Nothing was uploaded.", "Our team shares this AIKB")) {
+        const kept = await recordApi().share_with_organization(res.organization, remote);
+        res = kept.status === "ok" ? await recordApi().sync_committed(remote, upload, false) : kept;
+      }
+      if (res.status === "notes_conflict" && await recordConfirm("The same note was changed on two computers",
+        res.files.join("\n") + "\n\nAIKB can keep both. Yours stays as it is, and the other version is saved beside it, so you can compare them and delete one.", "Keep both"))
+        res = await recordApi().sync_committed(remote, upload, false, true);
+      syncOutput = recordSyncText(res);
+      const success = ["ok", "synced"].includes(res.status);
+      lastSyncSummary = success ? "Finished." : "Could not finish.";
+      showOutput();
+      showToast([saved, success ? "Sync finished." : (res.message || "Sync could not finish.")].filter(Boolean).join(" "),
+        success && !syncSkipped.length ? "ok" : "warn");
+      await refreshOverview(false);
+    } catch {
+      syncOutput = "Sync could not finish. Try again.";
+      lastSyncSummary = "Could not finish.";
+      showOutput();
+      showToast([saved, syncOutput].filter(Boolean).join(" "), "err");
+    } finally {
+      lastSyncAt = new Date();
+    }
   }
 
   function drawSync() {
@@ -5881,10 +6328,64 @@
 
     const page = el("div", { cls: "page" });
 
-    // Current state in one line
-    page.appendChild(el("div", { cls: "sync-status-line", id: "sync-state-line", text: syncStateLine() }));
+    const connected = Boolean((records.git_remote || {}).has_remote);
+    if (!$("sync-groups") && !readingSync && !syncing) readSyncOverview();
+    const ready = !readingSync && syncOverview?.status === "ok";
+    const syncButton = actionBtn("Sync now", "", () => runSyncAction(async () => {
+      const upload = syncUpload;
+      const groups = selectedSyncGroups().filter(g => g.kind === "note" && ["ready", "removed"].includes(g.reason));
+      if (upload && groups.length) {
+        const message = await saveSyncGroups(groups);
+        if (message === null) return;
+        await syncNow(message, upload);
+      } else await syncNow("", upload);
+    }), "go", { id: "btn-sync", disabled: !connected || syncing || !ready });
+    page.appendChild(el("div", { cls: "sync-status-line" },
+      el("span", { id: "sync-state-line", text: syncStateLine() }),
+      el("span", { cls: "muted", text: lastSyncAt ? "Last sync: " + lastSyncAt.toLocaleString() + " · " + lastSyncSummary : "Not synced since AIKB was opened." }),
+      syncButton));
 
-    if (!(records.git_remote || {}).has_remote) page.appendChild(connectCard());
+    if (STATE?.cloud_sync?.detected) page.appendChild(el("p", { cls: "banner warn",
+      text: "This folder is inside a cloud folder such as OneDrive or iCloud, so AIKB does not upload from it." }));
+    if (!connected) page.appendChild(connectCard());
+    if (connected) page.appendChild(drawSyncPlaces());
+    const offer = autoSync && !autoSync.consent;  // the question comes first, the schedule after what waits
+    if (connected && offer) page.appendChild(drawAutoSync());
+    page.appendChild(drawSyncGroups());
+    if (connected && !offer) page.appendChild(drawAutoSync());
+
+    // Git Sync
+    const remoteName = el("input", { id: "sync-remote-name", cls: "field-input", type: "text", value: syncRemote });
+    remoteName.addEventListener("change", () => { syncRemote = remoteName.value; $("sync-state-line").textContent = syncStateLine(); if (!syncing) readSyncOverview(); });
+    const syncPush = el("input", { id: "sync-push", type: "checkbox", checked: syncUpload });
+    syncPush.addEventListener("change", () => { syncUpload = syncPush.checked; });
+    const syncOut = el("pre", { id: "sync-output", cls: "code-out", text: syncOutput, hidden: !syncOutput });
+
+    const checkOut = el("p", { cls: "connect-note", role: "status", "aria-live": "polite" });
+    if ((records.git_remote || {}).has_remote) page.appendChild(el("div", { cls: "card", id: "connect-card" },
+      el("h2", { text: "Your private copy" }),
+      el("p", {
+        cls: "muted",
+        text: "Your other computers get changes at their next sync. You see above what is waiting.",
+      }),
+      el("div", { cls: "btn-row" },
+        el("label", { cls: "check-inline" }, syncPush, "Upload my changes too, if AIKB can confirm that the repository is private")
+      ),
+      el("div", { cls: "btn-row" },
+        el("button", {
+          cls: "btn",
+          type: "button",
+          on: async () => {
+            checkOut.textContent = "Checking…";
+            const res = await recordApi().repository_check();
+            checkOut.textContent = res.message;
+            checkOut.classList.toggle("bad", res.status !== "ok");
+          },
+        }, "Check who can read it")
+      ),
+      checkOut,
+      syncOut
+    ));
 
     // Backup & Restore (reuses backup_window.js via #record-backup-actions & #record-backup-result)
     page.appendChild(el("div", { cls: "card" },
@@ -5899,84 +6400,6 @@
       el("p", { cls: "muted", text: "A folder with all your notes and memories that you can read without AIKB, or take to another tool. Nothing here changes. To move to another computer, use a backup." }),
       el("div", { id: "export-actions", cls: "btn-row" }),
       el("div", { id: "export-result" })
-    ));
-
-    // Git Sync
-    const remoteName = el("input", { id: "sync-remote-name", cls: "field-input", type: "text", value: "origin" });
-    const syncPush = el("input", { id: "sync-push", type: "checkbox", checked: true });
-    const syncOut = el("pre", { id: "sync-output", cls: "code-out", text: syncOutput, hidden: !syncOutput });
-
-    const checkOut = el("p", { cls: "connect-note", role: "status", "aria-live": "polite" });
-    const showOutput = () => {
-      const place = document.getElementById("sync-output");  // the screen may have been drawn again since
-      if (place) { place.hidden = false; place.textContent = syncOutput; }
-    };
-    if ((records.git_remote || {}).has_remote) page.appendChild(el("div", { cls: "card", id: "connect-card" },
-      el("h2", { text: "Your repository" }),
-      el("p", {
-        cls: "muted",
-        text: "Your other computers get your memories from here. Sync brings in what changed there and uploads what changed here, and the messages between your agents too. AIKB shows your own changed notes before it uploads them.",
-      }),
-      el("div", { cls: "btn-row" },
-        el("label", { cls: "check-inline" }, syncPush, "Upload my changes too, if AIKB can confirm that the repository is private")
-      ),
-      el("div", { cls: "btn-row" },
-        el("button", {
-          id: "btn-sync",
-          disabled: syncing,
-          cls: "btn go",
-          type: "button",
-          on: async () => {
-            if (syncing || notesAsk.childElementCount) return;
-            setSyncing(true);
-            const upload = syncPush.checked, remote = remoteName.value;
-            try {
-            if (upload) {
-              const changed = await recordApi().notes_look().catch(() => ({}));
-              if ((changed.files || []).length && !await askAboutNotes(notesAsk, changed)) return;
-            }
-            syncOutput = "Syncing…";
-            showOutput();
-              let res = await recordApi().sync_committed(remote, upload, false);
-              if (res.organization && await recordConfirm(
-                "Everyone at " + res.organization + " may be able to read this",
-                res.message + " Nothing was uploaded.", "Our team shares this AIKB")) {
-                const kept = await recordApi().share_with_organization(res.organization, remote);
-                res = kept.status === "ok" ? await recordApi().sync_committed(remote, upload, false) : kept;
-              }
-              if (res.status === "notes_conflict" && await recordConfirm("The same note was changed on two computers",
-                res.files.join("\n") + "\n\nAIKB can keep both. Yours stays as it is, and the other version is saved beside it, so you can compare them and delete one.", "Keep both"))
-                res = await recordApi().sync_committed(remote, upload, false, true);
-              syncOutput = recordSyncText(res);
-              lastSyncSummary = res.status === "ok"
-                ? (res.message || "Succeeded.")
-                : (res.message || "Could not finish.");
-              showOutput();
-              showToast(res.status === "ok" ? "Sync finished." : (res.message || "Sync could not finish."), res.status === "ok" ? "ok" : "warn");
-              await refreshOverview(false);
-            } catch (e) {
-              syncOutput = "Sync could not finish. Your memories are safe on this computer. Try again.";
-              lastSyncSummary = "Could not finish.";
-              showOutput();
-              showToast(syncOutput, "err");
-            }
-            finally { setSyncing(false); }
-          },
-        }, "Sync now"),
-        el("button", {
-          cls: "btn",
-          type: "button",
-          on: async () => {
-            checkOut.textContent = "Checking…";
-            const res = await recordApi().repository_check();
-            checkOut.textContent = res.message;
-            checkOut.classList.toggle("bad", res.status !== "ok");
-          },
-        }, "Check who can read it")
-      ),
-      checkOut,
-      notesAsk,
-      syncOut
     ));
 
     // Closed "Git setup and checks" section: remote checks, Git guidance level, and 1.x tools
@@ -6063,7 +6486,7 @@
         ) : null,
         STATE.workspace.last_1x ? el("div", { cls: "subsection" },
           el("h3", { text: "Your last 1.x version" }),
-          el("p", { cls: "muted", text: "If you ever need the old version itself, it is this commit in your repository. If you use Sync, it is there too, for example on GitHub." }),
+          el("p", { cls: "muted", text: "If you ever need the old version itself, it is this saved version in your history. If you use Sync, it is there too, for example on GitHub." }),
           el("div", { cls: "btn-row" }, el("code", { id: "last-1x", text: STATE.workspace.last_1x }), copyButton(STATE.workspace.last_1x, "Copy"))
         ) : null
       )
@@ -7100,8 +7523,28 @@
     if (changed) drawMeldAgain();
   }
 
+  // While the page is on the screen it follows the sessions. A slow look, with many long sessions, makes the next one wait longer.
+  let meldDrawn = 0;
+  async function watchMeld() {
+    const free = () => view === "meld" && meld && !document.hidden && calm();
+    let took = 0;
+    if (free()) {
+      const req = meldReqId, start = Date.now();
+      const [now, live] = await Promise.all([recordApi().meld_overview(), recordApi().meld_live_sessions()]).catch(() => []);
+      took = Date.now() - start;
+      if (now?.status === "ok" && live?.status === "ok" && req === meldReqId && free()) {
+        const changed = JSON.stringify([now, live.live_sessions]) !== JSON.stringify([meld, meldLive]);
+        meld = now;
+        meldLive = live.live_sessions;
+        if (changed || Date.now() - meldDrawn > 60000) drawMeldAgain();  // each minute, for "5 min ago"
+      }
+    }
+    setTimeout(watchMeld, Math.max(4000, took * 10));
+  }
+
   // The window looks again by itself, so what is open stays open, and the keyboard stays where it was.
   function drawMeldAgain(focusTarget) {
+    meldDrawn = Date.now();
     const open = new Set([...mainEl.querySelectorAll("details[open][data-key]")].map(d => d.dataset.key));
     const at = focusTarget || !mainEl.contains(document.activeElement) ? null : document.activeElement;
     const box = at && at.closest("[data-key]");
@@ -7188,6 +7631,7 @@
   function drawMeld() {
     const top = el("div", { cls: "top" },
       el("h1", { text: "Mind Meld" }),
+      el("span", { cls: "pill ok", title: "This page updates by itself while it is open", text: "Live" }),
       el("div", { cls: "sp" }),
       el("button", { cls: "ic", type: "button", "data-focus": "primary", title: "Look again", on: () => loadMeld("primary") },
         iconSvg("refresh"), el("span", { cls: "hide", text: "Refresh" }))
@@ -7751,6 +8195,7 @@
   });
 
   window.addEventListener("focus", () => {
+    if (view === "sync" && !syncing) readSyncOverview();  // files may have changed in another program
     if (view === "msg" && !composingMsg && !busy) loadMessagesView(false);
     if (view === "meld" && !busy) loadMeld();
     if (view === "note" && calm()) loadNotesQuietly();  // back from a text editor, perhaps
@@ -7945,6 +8390,7 @@
       watchModel();
       watchAssistants();
       setTimeout(watchNews, 3000);
+      watchMeld();
     } finally {
       window.__aikbPreviewReady = true;
     }

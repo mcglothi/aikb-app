@@ -3,19 +3,22 @@
 AIKB commits its own files only: new records, the workspace markers, and .gitattributes if AIKB wrote it. The
 person's notes are never staged or stashed. Withdrawals take effect as soon as they are fetched, before any merge.
 
-A merge is worked out inside the Git folder, without touching the notes. Then each changed file is swapped in with one
-atomic rename, and only if it still holds a version that Git has. So a file with other content is always the person's,
-even after a crash, and finishing an interrupted merge is the same work done again. Merge hooks do not run.
+A merge is worked out inside the Git folder before touching the notes. Each displaced file is checked against the
+version we expected, and placing the new file refuses to replace a fresh editor save. Merge hooks do not run.
 
 One push is one ordinary, never forced, push of the branch that was checked out when the sync began.
 """
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+from contextvars import ContextVar
 import json
 import os
+import signal
 from pathlib import Path
+import shlex
 import shutil
 import sqlite3
 import subprocess
+import time
 import uuid
 
 from aikb_app import archive, device_grants, filelock, meld, memory_store, messages, note_dates, note_memories, platform_dirs, scope_names
@@ -25,6 +28,7 @@ MARKER = ".aikb/workspace.json"
 STORE_MARKER = f"{ledger.DIR}/{ledger.WORKSPACE}"
 ATTRIBUTES = ".gitattributes"
 LOCKS = ("index.lock", "HEAD.lock", "packed-refs.lock", "shallow.lock")
+MOVING = "aikb-sync-moving"
 BUSY = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
 ROUNDS = 4  # another device may push between our fetch and our push
 
@@ -35,7 +39,7 @@ WORDS = {
     "push_failed": "Your repository did not accept the upload. Your memories are safe on this computer. Check that your sign-in may change that repository, then sync again.",
     "push_race": "Your other computers keep sending changes. Sync again in a moment.",
     "offline": "Your repository cannot be reached. Your memories are safe on this computer. Check your connection and sign-in, then sync again.",
-    "finish_notes": "Some notes have changes that are only on this computer, and the sync would replace them. Sync again with uploading on and select them, so they are saved first. A file that is not in that list has to be committed in Git. Your versions are as you left them.",
+    "finish_notes": "Some files changed on this computer. Select those files to save them before syncing again.",
     "notes_conflict": "The same file was changed on two computers. Nothing is lost: your version is here, and the other one is in your repository.",
     "secret_note": "A file may contain a password or key, and your settings refuse those. Leave it out, or change this under Settings.",
     "too_large": "One of these files is larger than 95 MB, which GitHub does not accept. Leave it out, or move it out of this folder.",
@@ -75,12 +79,91 @@ class Stop(Exception):
         self.status, self.more = status, more
 
 
+background_git = ContextVar("background_git", default=False)
+
+
+def quiet_git_env():
+    if not background_git.get():
+        return {}
+    return dict(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_ASKPASS="",
+                SSH_ASKPASS="", SSH_ASKPASS_REQUIRE="never", GIT_SSH_COMMAND="ssh -o BatchMode=yes",
+                GH_PROMPT_DISABLED="1", GIT_NO_REPLACE_OBJECTS="1")
+
+
+def sign_in_needed(done):
+    return background_git.get() and any(reason in done.stderr.lower() for reason in (
+        b"authentication failed", b"permission denied", b"could not read username",
+        b"terminal prompts disabled", b"could not read password", b"logon failed", b"interactive authentication",
+        b"invalid username or token", b"returned error: 401", b"returned error: 403"))
+
+
+def _quiet_helper(value, *, windows=os.name == "nt"):
+    if value in ("", "manager", "manager-core", "cache", "store"):
+        return value
+    if value.startswith("!"):
+        with suppress(ValueError):
+            words = shlex.split(value[1:], posix=not windows)
+            if windows and words:
+                words[0] = words[0].strip("\"'").replace("\\", "/")
+            if len(words) == 3 and Path(words[0]).name.lower() in ("gh", "gh.exe") and words[1:] == ["auth", "git-credential"]:
+                return "!" + shlex.join(words)
+    return None
+
+
+def _run_command(command, *, cwd, env, data=None, timeout=60):
+    stop = background_git.get()
+    cancellable = hasattr(stop, "is_set")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    with getattr(stop, "launch", nullcontext()):
+        if cancellable and stop.is_set():
+            raise Stop("busy")
+        git = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags,
+                               start_new_session=cancellable and os.name != "nt")
+    with git:
+        try:
+            deadline = time.monotonic() + timeout
+            data = data or b""
+            while True:
+                remaining = max(0, deadline - time.monotonic())
+                try:
+                    out, err = git.communicate(data, timeout=min(0.1, remaining) if cancellable else remaining)
+                    return subprocess.CompletedProcess(command, git.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    if not cancellable or stop.is_set() or time.monotonic() >= deadline:
+                        raise
+                    data = None
+        except subprocess.TimeoutExpired:
+            if cancellable and os.name != "nt":
+                with suppress(ProcessLookupError):
+                    os.killpg(git.pid, signal.SIGTERM)
+                with suppress(subprocess.TimeoutExpired):
+                    git.communicate(timeout=0.2)
+                with suppress(ProcessLookupError):
+                    os.killpg(git.pid, signal.SIGKILL)
+            elif cancellable:
+                with suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(["taskkill", "/PID", str(git.pid), "/T", "/F"], capture_output=True,
+                                   timeout=0.4, creationflags=flags)
+                git.kill()
+            else:
+                git.terminate()
+                try:
+                    git.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    git.kill()
+            raise
+
+
 class _Repo:
     def __init__(self, root):
         self.root = root
+        self.git = filelock.git_executable() or "git"
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith("GIT_") or k.startswith(("GIT_CONFIG", "GIT_SSH", "GIT_ASKPASS", "GIT_AUTHOR", "GIT_COMMITTER"))}
         self.env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never", GIT_LITERAL_PATHSPECS="1", LC_ALL="C")
+        self.env.update(quiet_git_env())
+        self._quiet_credentials = None
         if not self.env.get("GIT_AUTHOR_EMAIL") and self.run("config", "user.email").returncode:
             for who in ("AUTHOR", "COMMITTER"):
                 self.env.update({f"GIT_{who}_NAME": "AIKB", f"GIT_{who}_EMAIL": "aikb@localhost.invalid"})
@@ -89,19 +172,29 @@ class _Repo:
 
     def run(self, *args, data=None, timeout=60, cwd=None, env=()):
         """Automatic maintenance would hold our pipes open, so it is off for these commands."""
-        command = [filelock.git_executable() or "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args]
-        with subprocess.Popen(command, cwd=cwd or self.root, env={**self.env, **dict(env)}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as git:
-            try:
-                out, err = git.communicate(data or b"", timeout=timeout)
-            except subprocess.TimeoutExpired:
-                git.terminate()  # Git removes its lock files when it is asked to stop
-                try:
-                    git.communicate(timeout=10)
-                except subprocess.TimeoutExpired:
-                    git.kill()
-                raise
-            return subprocess.CompletedProcess(command, git.returncode, out, err)
+        stop = background_git.get()
+        if hasattr(stop, "is_set") and stop.is_set():
+            raise Stop("busy")
+        command = [self.git, "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args]
+        if stop:
+            command[1:1] = ["-c", "credential.interactive=false",
+                            "-c", "http.followRedirects=false", "-c", "protocol.ext.allow=never",
+                            "-c", "fetch.recurseSubmodules=false"]
+            if args[0] in ("credential", "fetch", "ls-remote", "push"):
+                command[1:1] = self._credential_options()
+        return _run_command(command, cwd=cwd or self.root, env={**self.env, **dict(env)}, data=data, timeout=timeout)
+
+    def _credential_options(self):
+        if self._quiet_credentials is None:
+            config = self.run("config", "--null", "--get-regexp", r"^credential(\..*)?\.helper$")
+            options = ["-c", "credential.helper="]
+            for entry in filter(None, os.fsdecode(config.stdout).split("\0")):
+                key, _, value = entry.partition("\n")
+                helper = _quiet_helper(value)
+                if helper is not None:
+                    options.extend(("-c", f"{key}={helper}"))
+            self._quiet_credentials = options
+        return self._quiet_credentials
 
     def paths(self, *args, data=None):
         """The paths that a Git command lists with -z."""
@@ -397,6 +490,8 @@ class _Swap:
     def clean(self):
         if os.path.lexists(self.stage):
             filelock.remove_tree(self.stage)
+        with suppress(OSError):  # only goes when nothing waits in it
+            os.rmdir(self.repo.dir / MOVING)
 
     def _check_out(self, folder, tree, version):
         """Git writes these files as it would in the workspace, following the rules in that tree's .gitattributes."""
@@ -440,7 +535,7 @@ class _Swap:
                                          env={"GIT_DIR": str(self.repo.dir), "GIT_WORK_TREE": str(folder)}).strip()
         return any(alike(*version) for version in versions)
 
-    def _state(self, path, going=()):
+    def _state(self, path, going=(), seen=None):
         """("done" | "write" | "remove", []), or (None, what is in the way). Files whose key is in `going` will be removed first."""
         for folder in reversed(Path(path).parents[:-1]):
             now = self._look(self.repo.root / folder)
@@ -451,6 +546,8 @@ class _Swap:
             if now != "folder":
                 return ("done", []) if not self.wanted[path] else (None, [folder.as_posix()])
         now, wanted = self._look(self.repo.root / path), self.wanted[path]
+        if seen is not None:
+            seen[path] = now
         if now is None:
             if not wanted:
                 return "done", []
@@ -484,7 +581,8 @@ class _Swap:
         paths = sorted(self.wanted.keys() - self.links - set(skip))
         for path in [p for p in paths if not self.wanted[p]] + [p for p in paths if self.wanted[p]]:
             step("before_file")
-            todo, blocked = self._state(path)
+            seen = {}
+            todo, blocked = self._state(path, seen=seen)
             if skip and blocked:
                 continue
             if blocked:
@@ -492,44 +590,98 @@ class _Swap:
             if todo == "done":
                 continue
             try:
-                self._remove(path) if todo == "remove" else self._place(path)
+                self._change(path, todo, seen[path], step)
             except FileExistsError:
                 raise Stop("finish_notes", files=[path]) from None
             except PermissionError:
                 raise Stop("file_in_use", files=[path]) from None
             step("after_file")
 
-    def _remove(self, path):
-        file = self.repo.root / path
-        archive.retry_io(os.unlink, archive.fs_path(file))
-        for folder in file.parents:
-            if folder in (self.repo.root, self.repo.root / ledger.DIR, self.repo.root / ".aikb"):
-                break
+    def _change(self, path, todo, seen, step):
+        file = archive.fs_path(self.repo.root / path)
+        displaced = None
+        if seen is not None:
+            # Outside the staging tree, so cleanup cannot delete an editor's save. After a crash, _put_back finds it here.
+            folder = self.repo.dir / MOVING / uuid.uuid4().hex
+            displaced = archive.fs_path(folder / path)
+            displaced.parent.mkdir(parents=True)
             try:
-                os.rmdir(archive.fs_path(folder))
-            except OSError:
-                break
+                archive.retry_io(os.rename, file, displaced)
+            except FileNotFoundError:
+                raise FileExistsError(path) from None
+            step("file_moved")
+        try:
+            if displaced is not None and self._look(displaced) != seen:
+                raise FileExistsError(path)
+            if todo == "write":
+                new = archive.fs_path(self.new / path)
+                if file.name == ATTRIBUTES and not ledger.is_link(new):
+                    new = shutil.copy2(new, self.stage / f"attributes-{uuid.uuid4().hex}")
+                file.parent.mkdir(parents=True, exist_ok=True)
+                self._put(new, file)
+            elif os.path.lexists(file):
+                raise FileExistsError(path)
+        except BaseException:
+            if displaced is not None:
+                try:
+                    self._put(displaced, file)
+                except OSError:
+                    raise self._kept(folder, path) from None
+                filelock.remove_tree(folder)
+            raise
+        if displaced is not None:
+            if self._look(displaced) != seen:
+                raise self._kept(folder, path)
+            filelock.remove_tree(folder)
+        if todo == "remove":
+            for folder in file.parents:
+                if folder in (self.repo.root, self.repo.root / ledger.DIR, self.repo.root / ".aikb"):
+                    break
+                try:
+                    os.rmdir(folder)
+                except OSError:
+                    break
 
-    def _place(self, path):
-        new, file = archive.fs_path(self.new / path), archive.fs_path(self.repo.root / path)
-        file.parent.mkdir(parents=True, exist_ok=True)
-        if file.name == ATTRIBUTES and not ledger.is_link(new):  # the staged one still tells how to read the others
-            new = shutil.copy2(new, self.stage / f"attributes-{uuid.uuid4().hex}")
-        if os.path.lexists(file):
-            archive.retry_io(os.replace, new, file)
-        elif os.name == "nt":
-            archive.retry_io(os.rename, new, file)  # refuses to replace a file on Windows
+    @staticmethod
+    def _put(source, file):
+        if os.name == "nt":
+            archive.retry_io(os.rename, source, file)  # Windows rename refuses to replace.
         else:
             try:
-                os.link(new, file, follow_symlinks=False)  # refuses to replace a file
-                with suppress(OSError):
-                    os.unlink(new)  # now, because it changes the file's times and Git would find it changed later
+                os.link(source, file, follow_symlinks=False)
             except FileExistsError:
                 raise
-            except (OSError, NotImplementedError):  # no hard links here
+            except (OSError, NotImplementedError):  # no hard links on this drive
                 if os.path.lexists(file):
-                    raise FileExistsError(path) from None
-                os.rename(new, file)
+                    raise FileExistsError(file) from None
+                os.rename(source, file)
+                return
+            with suppress(OSError):
+                os.unlink(source)
+
+    def _kept(self, folder, path):
+        kept = self.repo.dir / "aikb-sync-kept" / folder.name
+        kept.parent.mkdir(exist_ok=True)
+        archive.retry_io(os.rename, folder, kept)
+        copy = str(kept / path)
+        return Stop("finish_notes", files=[path], kept_local=copy, message=f"{path} changed while syncing. A copy was kept at {copy}.")
+
+
+def _put_back(repo):
+    """A crash between moving a file away and placing the new one leaves its place empty. The old one returns first."""
+    for folder in sorted((repo.dir / MOVING).glob("*")):
+        for file in [file for file in folder.rglob("*") if ledger.is_link(file) or not file.is_dir()]:
+            place = archive.fs_path(repo.root / file.relative_to(folder))
+            if not os.path.lexists(place):
+                place.parent.mkdir(parents=True, exist_ok=True)
+                _Swap._put(archive.fs_path(file), place)
+        if any(ledger.is_link(file) or not file.is_dir() for file in folder.rglob("*")):  # its place is taken: keep it
+            (repo.dir / "aikb-sync-kept").mkdir(exist_ok=True)
+            archive.retry_io(os.rename, folder, repo.dir / "aikb-sync-kept" / folder.name)
+        else:
+            filelock.remove_tree(folder)
+    with suppress(OSError):
+        os.rmdir(repo.dir / MOVING)
 
 
 def _index_info(version):
@@ -605,6 +757,7 @@ def _recover(repo, note, ref, step, *, abandon=False):
     repo.check_free()
     if os.path.lexists(repo.dir / "aikb-sync"):
         filelock.remove_tree(repo.dir / "aikb-sync")
+    _put_back(repo)
     try:
         found = json.loads(note.read_bytes())
         base, target = found["base"], found["target"]
@@ -787,12 +940,18 @@ def _upstream(repo, remote, branch):
     return branch
 
 
-def _fetch(repo, remote, branch):
+def _fetch(repo, remote, branch, source=None):
     """The remote branch's commit, or None if the remote is empty."""
     tracking = f"refs/remotes/{remote}/{branch}"
-    if repo.run("fetch", "-q", "--no-tags", remote, f"+refs/heads/{branch}:{tracking}", timeout=300).returncode == 0:
+    source = source or remote
+    fetched = repo.run("fetch", "-q", "--no-tags", source, f"+refs/heads/{branch}:{tracking}", timeout=300)
+    if fetched.returncode == 0:
         return repo.text("rev-parse", tracking + "^{commit}")
-    listed = repo.run("ls-remote", "--heads", remote, timeout=120)
+    if sign_in_needed(fetched):
+        raise Stop("sign_in_needed")
+    listed = repo.run("ls-remote", "--heads", source, timeout=120)
+    if sign_in_needed(listed):
+        raise Stop("sign_in_needed")
     if listed.returncode:
         raise Stop("offline")
     repo.check_free()
@@ -801,6 +960,53 @@ def _fetch(repo, remote, branch):
     if listed.stdout.strip():
         raise Stop("new_branch")
     return None
+
+
+def _private_tip(repo, remote, branch, old, tip, safety):
+    """Remember which destination was verified and which version it accepted."""
+    from aikb_app import auto_sync, app_settings
+
+    if len(safety.get("urls", ())) != 1:
+        return
+    with suppress(Stop, OSError, ValueError, subprocess.SubprocessError):
+        connection, url = auto_sync._connection(repo, remote)
+        if (safety.get("urls") != [url] or connection["address"] != connection["fetch_address"]
+                or connection["destination_branch"] != branch):
+            return
+        state = auto_sync._state_file(repo.root)
+        if not state:
+            return
+        if not safety.get("allowed"):
+            with app_settings.edit_local_state(state) as saved:
+                if saved.get("private_tip", {}).get("connection") == connection:
+                    saved.pop("private_tip", None)
+            return
+        tracking = f"refs/remotes/{remote}/{branch}"
+        if old != tip and repo.head(tracking) == old:
+            repo.run("update-ref", tracking, tip, old or "0" * len(tip))
+        with app_settings.edit_local_state(state) as saved:
+            saved["private_tip"] = dict(connection=connection, tip=tip)
+
+
+def safe_in_private_copy(repo, remote):
+    from aikb_app import auto_sync
+
+    try:
+        receipt = auto_sync._settings(auto_sync._state_file(repo.root)).get("private_tip")
+        if not receipt:
+            return False
+        connection, _ = auto_sync._connection(repo, remote)
+        tip = receipt["tip"]
+        branch = connection["destination_branch"]
+        return (connection == receipt["connection"]
+                and tip == repo.head() == repo.head(f"refs/remotes/{remote}/{branch}")
+                and not memory_store._prepared(memory_store.local_dir(repo.root))
+                and not any(row.startswith("S ") or row[:1].islower() for row in repo.paths("ls-files", "-v", "-z"))
+                and not repo.paths("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ledger.DIR, MARKER)
+                and not repo.out("status", "--porcelain=v1", "-z", "--untracked-files=all")
+                and tip == repo.head())
+    except (Stop, OSError, ValueError, subprocess.SubprocessError, memory_store.Unavailable):
+        return False
 
 
 def _check_log_names(repo, commit):
@@ -832,7 +1038,7 @@ def _recall(root, *, check_current=True):
     return answer["complete"], sorted({r["code"] for r in answer["reasons"]})
 
 
-def sync(root, remote="origin", *, push=True, safety=None, step=lambda phase: None, keep_both=False):
+def sync(root, remote="origin", *, push=True, safety=None, step=lambda phase: None, keep_both=False, automatic=None):
     """Commit AIKB's files, take in the remote's changes, and upload. `safety()` must allow an upload: {"allowed": bool}."""
     root = Path(root).resolve()
     result = dict(pushed=False, saved=0, received=0)
@@ -849,7 +1055,8 @@ def sync(root, remote="origin", *, push=True, safety=None, step=lambda phase: No
             try:
                 platform_dirs.require_save(root)
                 checked = True
-                status = _sync(root, store, remote, push, safety or (lambda: {"allowed": False}), step, result, {} if keep_both else None)
+                status = _sync(root, store, remote, push, safety or (lambda: {"allowed": False}),
+                               step, result, {} if keep_both else None, automatic)
             finally:
                 filelock.unlock(lock.fileno())
     except platform_dirs.WorkspaceChanged as exc:
@@ -864,7 +1071,7 @@ def sync(root, remote="origin", *, push=True, safety=None, step=lambda phase: No
     with suppress(OSError, ValueError):
         result["unfinished"] = len(memory_store.unfinished(root, check_current=not checked))
     complete, reasons = _recall(root, check_current=not checked)
-    message = status == "upload_blocked" and result.get("message") or WORDS.get(status) or memory_store.WORDS.get(status) or WORDS["git_unavailable"]
+    message = result.get("message") or WORDS.get(status) or memory_store.WORDS.get(status) or WORDS["git_unavailable"]
     if held := result.get("messages_held"):
         message += f" {held} message{'s' if held > 1 else ''} may contain a password or key, so AIKB did not upload {'them' if held > 1 else 'it'}."
     if held := result.get("progress_held"):
@@ -874,7 +1081,7 @@ def sync(root, remote="origin", *, push=True, safety=None, step=lambda phase: No
     return dict(result, status=status, message=message, complete=complete, reasons=reasons)
 
 
-def _sync(root, store, remote, push, safety, step, result, kept=None):
+def _sync(root, store, remote, push, safety, step, result, kept=None, automatic=None):
     _recall(root, check_current=False)  # a device that has not read its records yet does so now
     if not hasattr(store, "index"):
         raise memory_store.Unavailable("records_folder_unavailable")
@@ -889,11 +1096,16 @@ def _sync(root, store, remote, push, safety, step, result, kept=None):
         if repo.branch() != ref:
             raise Stop("branch_moved")
 
-    with memory_store._app_lock(store.local, wait=True):
+    with memory_store._app_lock(store.local, wait=automatic is None):
+        if automatic:
+            repo.check_free()
         _recover(repo, note, ref, step)
-    branch = _upstream(repo, remote, ref.removeprefix("refs/heads/"))
+    branch = automatic.branch if automatic else _upstream(repo, remote, ref.removeprefix("refs/heads/"))
+    if automatic:
+        automatic.prepare(repo, store)
+    destination = automatic.destination if automatic else remote
     for _ in range(ROUNDS):
-        with memory_store._app_lock(store.local, wait=True):  # no save may land halfway through a commit or merge
+        with memory_store._app_lock(store.local, wait=automatic is None):  # no save may land halfway through a commit or merge
             same_branch()
             memory_store._finish(store)
             result["saved"] += _commit(repo, store)
@@ -901,7 +1113,7 @@ def _sync(root, store, remote, push, safety, step, result, kept=None):
             _commit_dates(repo)
         step("committed")
         _recall(root, check_current=False)
-        theirs = _fetch(repo, remote, branch)
+        theirs = _fetch(repo, remote, branch, destination if automatic else None)
         step("fetched")
         _recall(root, check_current=False)
         step("recalled")
@@ -909,7 +1121,7 @@ def _sync(root, store, remote, push, safety, step, result, kept=None):
             _check_remote(repo, store, theirs)
             ours = repo.head(ref)
             if ours != theirs and not repo.contains(ours, theirs):
-                with memory_store._app_lock(store.local, wait=True):
+                with memory_store._app_lock(store.local, wait=automatic is None):
                     same_branch()
                     _merge(repo, note, ref, theirs, step, kept=kept)
                 if kept:
@@ -922,8 +1134,18 @@ def _sync(root, store, remote, push, safety, step, result, kept=None):
         if sent == theirs:
             if _ours(repo, store):
                 continue  # saved while we were fetching
+            found = safety()
+            _private_tip(repo, remote, branch, theirs, sent, found)
+            if automatic:
+                automatic.check_destination(repo, found)
             return "synced"
+        if automatic:
+            automatic.review_upload(repo, sent, theirs)
         found = safety()
+        if not found.get("allowed"):
+            _private_tip(repo, remote, branch, theirs, sent, found)
+        if automatic:
+            automatic.check_destination(repo, found)
         if not found.get("allowed"):
             result.update({k: found[k] for k in ("message", "organization") if found.get(k)})
             return "upload_blocked"
@@ -932,14 +1154,25 @@ def _sync(root, store, remote, push, safety, step, result, kept=None):
         if not push:
             return "ready_to_push"
         step("pushing")
-        done = repo.run("push", "-q", remote, f"{sent}:refs/heads/{branch}", timeout=300)
+        target = f"refs/heads/{branch}"
+        options = []
+        if automatic:
+            # A rewind could make old, unreviewed history part of the upload. Require the exact
+            # remote version we reviewed, and still allow only a fast-forward.
+            if theirs and not repo.contains(sent, theirs):
+                raise Stop("push_race")
+            options = [f"--force-with-lease={target}:{theirs or ''}", "--no-follow-tags", "--recurse-submodules=no"]
+        done = repo.run("push", "-q", *options, destination, f"{sent}:{target}", timeout=300)
         if done.returncode == 0:
             result["pushed"] = True
             step("pushed")
             if _ours(repo, store):
                 continue
+            _private_tip(repo, remote, branch, theirs, sent, found)
             return "synced"
-        listed = repo.run("ls-remote", remote, f"refs/heads/{branch}", timeout=120)
+        if sign_in_needed(done):
+            raise Stop("sign_in_needed")
+        listed = repo.run("ls-remote", destination, f"refs/heads/{branch}", timeout=120)
         now = listed.stdout.decode().split()[:1]
         if listed.returncode or now == ([theirs] if theirs else []):
             if repo.text("rev-parse", "--is-shallow-repository") == "true":
@@ -949,5 +1182,6 @@ def _sync(root, store, remote, push, safety, step, result, kept=None):
             result["pushed"] = True  # only the answer was lost
             if _ours(repo, store):
                 continue
+            _private_tip(repo, remote, branch, theirs, sent, found)
             return "synced"
     raise Stop("push_race")

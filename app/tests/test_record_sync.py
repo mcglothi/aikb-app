@@ -201,6 +201,94 @@ class RecordSync(unittest.TestCase):
         self.assertEqual((self.b / "notes.md").read_text(), "from b\n")
         self.assertEqual(git(self.b, "status", "--porcelain"), "")
 
+    def test_pull_keeps_an_editor_save_during_replacement_or_removal(self):
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                name = "removed.md" if remove else "edit.md"
+                file = self.a / name
+                file.write_text("old")
+                git(self.a, "add", name)
+                git(self.a, "commit", "-qm", "add note")
+                self.ok(self.a)
+                copy = self.clone("remove" if remove else "edit")
+                if remove:
+                    (copy / name).unlink()
+                else:
+                    (copy / name).write_text("other computer")
+                git(copy, "add", "-A")
+                git(copy, "commit", "-qm", "change note")
+                self.ok(copy)
+                rename = os.rename
+
+                def save_then_move(source, destination, *args, **kwargs):
+                    if Path(source) == file:
+                        file.write_text("editor saved during pull")
+                    return rename(source, destination, *args, **kwargs)
+
+                with patch.object(os, "rename", save_then_move):
+                    result = self.sync(self.a)
+                self.assertEqual(result["status"], "finish_notes", result)
+                self.assertEqual(result["files"], [name])
+                self.assertEqual(file.read_text(), "editor saved during pull")
+                # Resolve this case before the next one.
+                file.write_text("old")
+                self.ok(self.a)
+
+    def test_a_kill_between_the_old_file_and_the_new_one(self):
+        code = ("import os,sys; from aikb_app import record_sync as r\n"
+                "r.sync(sys.argv[1], safety=lambda: {'allowed': True}, step=lambda p: p == 'file_moved' and os._exit(9))")
+        for text in ("newer", None):
+            with self.subTest(text=text):
+                (self.b / "plan.md").write_text("first")
+                git(self.b, "add", "plan.md")
+                git(self.b, "commit", "-qm", "note")
+                self.ok(self.b)
+                self.ok(self.a)
+                (self.b / "plan.md").write_text(text) if text else (self.b / "plan.md").unlink()
+                git(self.b, "commit", "-qam", "change")
+                self.ok(self.b)
+                done = subprocess.run([sys.executable, "-B", "-c", code, str(self.a)], cwd=Path(__file__).parents[1])
+                self.assertEqual(done.returncode, 9)
+                self.assertTrue(list((self.a / ".git" / record_sync.MOVING).glob("*/*")))
+                self.ok(self.a)
+                self.assertEqual((self.a / "plan.md").read_text() if text else (self.a / "plan.md").exists(), text or False)
+                self.assertEqual(git(self.a, "status", "--porcelain"), "")
+                self.assertEqual(list((self.a / ".git" / record_sync.MOVING).glob("*")), [])
+
+    def test_pull_on_a_drive_without_hard_links(self):
+        (self.b / "plan.md").write_text("first")
+        git(self.b, "add", "plan.md")
+        git(self.b, "commit", "-qm", "note")
+        self.ok(self.b)
+        self.ok(self.a)
+        (self.b / "plan.md").write_text("newer")
+        git(self.b, "commit", "-qam", "change")
+        self.ok(self.b)
+        with patch.object(os, "link", side_effect=PermissionError(1, "not permitted")):
+            self.ok(self.a)
+        self.assertEqual((self.a / "plan.md").read_text(), "newer")
+
+    def test_pull_keeps_both_editor_saves_if_the_path_reappears(self):
+        file = self.a / "notes.md"
+        (self.b / "notes.md").write_text("other computer")
+        git(self.b, "add", "notes.md")
+        git(self.b, "commit", "-qm", "change note")
+        self.ok(self.b)
+        rename = os.rename
+
+        def save_twice(source, destination, *args, **kwargs):
+            if Path(source) != file:
+                return rename(source, destination, *args, **kwargs)
+            file.write_text("first save")
+            rename(source, destination, *args, **kwargs)
+            file.write_text("second save")
+
+        with patch.object(os, "rename", save_twice):
+            result = self.sync(self.a)
+        self.assertEqual(result["status"], "finish_notes", result)
+        self.assertEqual(file.read_text(), "second save")
+        self.assertEqual(Path(result["kept_local"]).read_text(), "first save")
+
     def test_another_git_operation_is_never_touched(self):
         for name, status in (("MERGE_HEAD", "git_busy"), ("index.lock", "git_locked")):
             path = self.b / ".git" / name
@@ -516,6 +604,8 @@ class RecordSync(unittest.TestCase):
                 mine, stop_at, kill, calls = {}, rng.randint(0, 34), rng.random() < .8, []
 
                 def step(phase):
+                    if phase == "file_moved" and not os.environ.get("AIKB_SYNC_ROUNDS"):  # has its own test; more rounds take it in
+                        return
                     calls.append(phase)
                     if len(calls) == stop_at + 1:
                         if kill:

@@ -380,6 +380,18 @@ def test_install_refuses_busy_work(owner):
         assert "finish its current work" in owner.updates_install()["message"]
 
 
+def test_ready_update_names_the_assistants_at_work(owner, monkeypatch):
+    from aikb_app import meld
+
+    owner._update_job = dict(step="ready", message="")
+    monkeypatch.setattr(meld, "in_use", lambda root: ["claude-code", "something-else"])
+    assert owner.updates_install_state()["in_use"] == ["Claude Code", "something-else"]
+    monkeypatch.setattr(meld, "in_use", lambda root: 1 / 0)  # a failed look never holds up an update
+    assert owner.updates_install_state()["in_use"] == []
+    owner._update_job = dict(step="download")
+    assert "in_use" not in owner.updates_install_state()
+
+
 def test_owner_installs_selected_tag_asynchronously(owner, monkeypatch, tmp_path):
     folder = tmp_path / "staged"
     folder.mkdir()

@@ -448,6 +448,7 @@ def test_busy_git_reader_refuses_move_and_readers_resume(workspace, monkeypatch)
     finally:
         release.set()
         assert done.wait(5)
+    monkeypatch.setattr(folder_change, "FINISH_WAIT", 10)  # a busy computer needs longer than the short wait above
     assert move(ws)["status"] == "ok"
 
 

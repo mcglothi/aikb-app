@@ -119,6 +119,20 @@ def _window_preferences(path):
     return saved if isinstance(saved, dict) else {}
 
 
+@contextmanager
+def edit_local_state(path):
+    from aikb_app.memory_store import _atomic_write
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _one_at_a_time(path.with_suffix(".lock")):
+        saved = _window_preferences(path)
+        before = json.dumps(saved)
+        yield saved
+        after = json.dumps(saved)
+        if after != before:
+            _atomic_write(path, after.encode("utf-8"))
+
+
 class WindowPreferencesOwner:
     """Window presentation, stored locally and keyed by workspace identity."""
 

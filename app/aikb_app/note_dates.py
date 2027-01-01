@@ -51,9 +51,11 @@ def _git(root: Path, *args: str) -> bytes | None:
     if not git:
         return None  # on a Mac, trying it anyway would open Apple's installer
     try:
-        done = subprocess.run([git, "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", *args],
-                              cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        from aikb_app import record_sync
+
+        done = record_sync._run_command(
+            [git, "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", *args],
+            cwd=root, env=env, timeout=TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         return None
     return None if done.returncode else done.stdout

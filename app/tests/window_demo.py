@@ -55,6 +55,9 @@ METHODS = {
     "feedback_list", "feedback_add", "feedback_edit", "feedback_remove", "feedback_draft", "feedback_open_draft",
     "updates_look", "files_changed", "search_model_choice", "file_keep", "file_put_back", "memory_show_file", "updates_due", "set_app_setting", "set_window_preference", "updates_open", "feedback_open", "export_run", "export_show", "backup_create", "backup_check", "backup_restore_prepare", "backup_restore_run",
     "updates_install", "updates_install_state", "updates_install_cancel", "updates_install_restart",
+    "repository_check", "share_with_organization",
+    "sync_overview", "sync_group_files", "sync_save_groups", "sync_never", "sync_never_list", "sync_again",
+    "auto_sync_state", "auto_sync_set",
     "backup_restore_cancel", "sync_committed", "convert_preview", "convert_run", "convert_cancel", "open_finished_folder",
     "verify_remote_url", "evaluate_git_push_safety", "preview_migration", "apply_migration",
     "restore_migration_recovery", "preview_support_bundle", "export_support_bundle",
@@ -76,6 +79,7 @@ class DemoUpdates:
         self.restart_error = None
         self.restarted = Event()
         self.calls = []
+        self.in_use = []
 
     def answer(self, method):
         self.calls.append(method)
@@ -98,6 +102,8 @@ class DemoUpdates:
                     self.job = dict(step="check")
             elif self.advance and state["step"] == "check":
                 self.job = dict(step="ready")
+            if state["step"] == "ready":
+                state["in_use"] = list(self.in_use)
             return state
         if method == "updates_install_cancel":
             self.job = dict(step="cancelled", message="The update was cancelled.")
@@ -157,6 +163,15 @@ def populate(root):
     (root / "personal" / "recipes.md").write_text("# Recipes\n- Use metric measurements.\n", encoding="utf-8")
     (root / "work").mkdir(exist_ok=True)
     (root / "work" / "weekly.md").write_text("# Weekly Notes\n- Send update on Thursday.\n", encoding="utf-8")
+
+
+def sync_group_fixture(id, reason, *, title="work", kind="note", count=1, sample=None):
+    """A grouped bridge answer for the window's synthetic sync scenarios."""
+    return dict(id=id, title=title, kind=kind, reason=reason, count=count,
+                bytes=0 if reason == "removed" else count * 80,
+                sample=sample or [f"{title}/example.md"],
+                changes=dict(new=count if reason != "removed" else 0,
+                             edited=0, removed=count if reason == "removed" else 0))
 
 
 def populate_old(root, staging):

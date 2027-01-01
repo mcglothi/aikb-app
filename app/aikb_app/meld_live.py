@@ -233,6 +233,26 @@ def _read(app, folder, path, own_id):
     return result
 
 
+def written_since(app, since, *, home=None, env=None):
+    """Whether the app has added to one of its sessions since then. Only looks at the times of the files."""
+    env = os.environ if env is None else env
+    home = Path(env.get("AIKB_APP_HOME") or Path.home()) if home is None else Path(home)
+    with suppress(OSError, RuntimeError, ValueError):
+        return any(True for _ in _files(*_place(app, home, env), since))
+    return False
+
+
+def _place(app, home, env):
+    claude = app == "claude-code"
+    variable, default = ("CLAUDE_CONFIG_DIR", ".claude") if claude else ("CODEX_HOME", ".codex")
+    place = env.get(variable)
+    root = Path(place).expanduser() if place else home / default
+    root = root.resolve(strict=True)  # the person may keep the app's own folder elsewhere, behind a link
+    return (root / ("projects" if claude else "sessions"),
+            (None,) if claude else (r"[0-9]{4}", r"[0-9]{2}", r"[0-9]{2}"),
+            re.compile(r".+\.jsonl" if claude else r"rollout-.+\.jsonl"))
+
+
 def sessions(apps=APPS, *, home=None, env=None, caller=""):
     env = os.environ if env is None else env
     # An AIKB with a folder of its own, as in tests and demos, never looks at the person's real sessions
@@ -240,17 +260,10 @@ def sessions(apps=APPS, *, home=None, env=None, caller=""):
     since = time.time() - 24 * 60 * 60
     result = []
     for app in apps:
-        claude = app == "claude-code"
-        variable, default = ("CLAUDE_CONFIG_DIR", ".claude") if claude else ("CODEX_HOME", ".codex")
-        place = env.get(variable)
-        root = Path(place).expanduser() if place else home / default
-        identity = "CLAUDE_SESSION_ID" if claude else "CODEX_THREAD_ID"
+        identity = "CLAUDE_SESSION_ID" if app == "claude-code" else "CODEX_THREAD_ID"
         own_id = env.get(identity) if app == caller else None
         with suppress(OSError, RuntimeError, ValueError):
-            root = root.resolve(strict=True)  # the person may keep the app's own folder elsewhere, behind a link
-            folder = root / ("projects" if claude else "sessions")
-            levels = (None,) if claude else (r"[0-9]{4}", r"[0-9]{2}", r"[0-9]{2}")
-            pattern = re.compile(r".+\.jsonl" if claude else r"rollout-.+\.jsonl")
+            folder, levels, pattern = _place(app, home, env)
             found = 0
             for path, _ in sorted(_files(folder, levels, pattern, since),
                                   key=lambda pair: (pair[1].st_mtime_ns, pair[0].name), reverse=True):

@@ -48,13 +48,18 @@ def is_grants(path: str) -> bool:
 
 
 def _ask_git(git: str, root: Path) -> str | None:
+    from aikb_app import record_sync
+
+    def run(*args):
+        return record_sync._run_command([git, *args], cwd=root, env=os.environ, timeout=5)
+
     try:
-        tracked = subprocess.run([git, "ls-files", "-z"], cwd=root, capture_output=True, timeout=5)
+        tracked = run("ls-files", "-z")
         if tracked.returncode:
             return "Git could not verify that device grants are local."
         if any(is_grants(os.fsdecode(name)) for name in tracked.stdout.split(b"\0")):
             return "The device grants file is tracked by Git. Remove it from the index before granting access or syncing."
-        ignored = subprocess.run([git, "check-ignore", "--no-index", "-q", "--", GRANTS], cwd=root, capture_output=True, timeout=5)
+        ignored = run("check-ignore", "--no-index", "-q", "--", GRANTS)
         if ignored.returncode != 0:
             return NOT_IGNORED
     except (OSError, subprocess.SubprocessError):

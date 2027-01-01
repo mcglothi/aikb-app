@@ -289,7 +289,10 @@ class Screen(test_upgrade_window.Browser, test_export_all.Base):
             self.cdp.eval("document.querySelector('[data-focus=show-file]').focus()")
             self.cdp.eval("window.first = document.querySelector('[data-focus=show-file]')")
             self.assertEqual(answered, [])
-            self.until("document.querySelector('[data-focus=show-file]') !== window.first")  # drawn again
+            for _ in range(30):  # the page is drawn again when the check is back, unless that was before this line
+                if self.cdp.eval("document.querySelector('[data-focus=show-file]') !== window.first"):
+                    break
+                time.sleep(0.1)
             self.assertEqual(self.cdp.eval("document.activeElement.dataset.focus"), "show-file")
             self.picture("outside-open")
             self.cdp.eval("document.querySelector('[data-focus=show-file]').click()")

@@ -209,10 +209,20 @@ class UpdateOwner:
                 step, message = "cancelled", "The update was cancelled."
             self._update_job.update(step=step, message=message)
 
+    def _update_in_use(self):
+        """Names of the assistants at work, so that an update can wait for them. A failed look never blocks an update."""
+        from aikb_app import harnesses, meld
+
+        with suppress(Exception):
+            return [harnesses.BY_ID[key].name if key in harnesses.BY_ID else key for key in meld.in_use(self.workspace_dir)]
+        return []
+
     def updates_install_state(self):
         with _INSTALL:
-            if job := getattr(self, "_update_job", None):
-                return job.copy()
+            job = getattr(self, "_update_job", {}).copy()
+        if job:
+            return dict(job, in_use=self._update_in_use()) if job["step"] == "ready" else job
+        with _INSTALL:
             messages = {"updated": "AIKB was updated. Restart your assistants so they use the new version.", "failed": "AIKB could not install the update. Try again, or use the download page."}
             result = getattr(self, "_update_result", None)
             return dict(step=None, done=0, total=0, result=result,

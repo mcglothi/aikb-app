@@ -8,7 +8,7 @@ import unittest.mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 
-from aikb_app import memory_store as ms, remote_privacy as rp
+from aikb_app import auto_sync, memory_store as ms, remote_privacy as rp
 from aikb_app.app import Aikb2JsBridge
 from aikb_app.backend import Aikb2PreviewBackend
 from test_record_sync import git
@@ -95,7 +95,7 @@ class Connect(Base):
             self.see("Creates me/my-memory")
             self.picture("connect-3")
             self.click("Create a private repository")
-            self.see("Your repository")
+            self.see("Your private copy")
         self.picture("connect-4")
         self.assertIn("aikb", git(self.base / "hub/my-memory.git", "log", "--format=%an%s", "main").lower())
         self.click("Check who can read it")
@@ -107,29 +107,30 @@ class Connect(Base):
         self.see("Creates me/aikb")
         self.fill("connect-url", "https://github.com/me/kb")
         self.click("Connect")
-        self.see("Your repository")
+        self.see("Your private copy")
         (self.a / "plan.md").write_text("The why and the how")
         (self.a / "keys.md").write_text("AKIAIOSFODNN7EXAMPLE")
-        self.click("Sync now")
-        self.see("Sync your changed notes too?")
-        self.see("may contain a password")
-        self.see("Save 1 file and sync")
+        self.come_back()
+        self.see("plan.md", "sync-groups")
+        self.see("May contain a password", "sync-groups")
         self.picture("connect-6")
         (self.a / "plan.md").write_text("changed meanwhile")
-        self.click("Save 1 file and sync")
-        self.see("changed after AIKB listed it")
-        self.click("Save 1 file and sync")
+        self.click("Sync now")
+        self.see("changed after AIKB listed it", "toast")
+        self.until("!document.getElementById('btn-sync').disabled")
+        self.click("Sync now")
         for _ in range(200):
             if "plan.md" in git(self.base / "hub/kb.git", "ls-tree", "--name-only", "main"):
                 break
             time.sleep(0.05)
         self.assertEqual(git(self.base / "hub/kb.git", "show", "main:plan.md"), "changed meanwhile")
         self.assertNotIn("keys.md", git(self.base / "hub/kb.git", "ls-tree", "--name-only", "main"))
-        self.until("!document.getElementById('btn-sync').disabled && !document.querySelector('.notes-ask')")
-        self.click("Sync now")
-        self.see("Sync without these")
-        self.click("Cancel")
-        self.until("!document.querySelector('.notes-ask')")
+        self.see("1 note has changes that are only on this computer", "sync-state-line")
+
+    def come_back(self):
+        """The window gets the focus again, as after writing a note in another program."""
+        self.until("!document.getElementById('btn-sync').disabled")
+        self.cdp.eval("window.dispatchEvent(new Event('focus'))")
 
     def test_many_old_files_at_the_first_sync_are_not_selected(self):
         self.repository("kb")
@@ -137,40 +138,66 @@ class Connect(Base):
         self.see("Creates me/aikb")
         self.fill("connect-url", "https://github.com/me/kb")
         self.click("Connect")
-        self.see("Your repository")
+        self.see("Your private copy")
         for n in range(12):
             (self.a / f"plan {n}.md").write_text("waited here")
-        self.click("Sync now")
-        self.see("12 files were changed or added")
-        self.see("Sync without these")
-        self.click("Select all notes")
-        self.see("Save 12 files and sync")
+        self.come_back()
+        self.see("Select the groups you want to sync", "sync-groups")
+        self.assertFalse(self.cdp.eval("document.querySelector('[data-sync-group]').checked"))
+        self.click("Select all")
+        self.assertTrue(self.cdp.eval("document.querySelector('[data-sync-group]').checked"))
         self.picture("connect-many")
-        self.click("Clear all")
-        self.see("Sync without these")
-        self.click("Cancel")
 
-    def test_the_question_survives_another_screen(self):
+    def test_the_selection_survives_another_screen(self):
         self.repository("kb")
         self.click("Connect to GitHub")
         self.see("Creates me/aikb")
         self.fill("connect-url", "https://github.com/me/kb")
         self.click("Connect")
-        self.see("Your repository")
+        self.see("Your private copy")
         (self.a / "plan.md").write_text("one")
-        self.click("Sync now")
-        self.see("Save 1 file and sync")
+        self.come_back()
+        self.see("plan.md", "sync-groups")
+        self.cdp.eval("document.querySelector('[data-sync-group]').click()")
+        self.assertFalse(self.cdp.eval("document.querySelector('[data-sync-group]').checked"))
         for name in ("Memories", "Sync and backup"):
-            self.cdp.eval("[...document.querySelectorAll('nav button, aside button, .rail button, button')].find(b => b.innerText.trim().startsWith(%s)).click()" % json.dumps(name))
+            self.cdp.eval("[...document.querySelectorAll('button')].find(b => b.innerText.trim().startsWith(%s)).click()" % json.dumps(name))
             time.sleep(0.3)
-        self.see("Save 1 file and sync")
-        self.click("Cancel")
+        self.see("plan.md", "sync-groups")
+        self.assertFalse(self.cdp.eval("document.querySelector('[data-sync-group]').checked"))
+        self.cdp.eval("document.querySelector('[data-sync-group]:not(:checked)')?.click()")
         self.until("!document.getElementById('btn-sync').disabled")
         self.click("Sync now")
-        self.see("Save 1 file and sync")
-        self.click("Save 1 file and sync")
-        self.until("!document.getElementById('btn-sync').disabled && !document.querySelector('.notes-ask')")
+        self.until("!document.getElementById('btn-sync').disabled && !document.querySelector('[data-sync-group]')")
         self.assertEqual(git(self.base / "hub/kb.git", "show", "main:plan.md"), "one")
+
+    def test_automatic_sync_is_on_for_a_new_connection_and_asked_for_an_older_one(self):
+        self.repository("kb")
+        self.click("Connect to GitHub")
+        self.see("AIKB then syncs by itself every 15 minutes")
+        self.see("Creates me/aikb")
+        self.fill("connect-url", "https://github.com/me/kb")
+        self.assertFalse(self.back.auto_sync_state()["consent"])
+        self.click("Connect")
+        self.see("Next:", "auto-sync")
+        self.assertEqual([self.back.auto_sync_state()[k] for k in ("consent", "schedule", "notes")], [True, "15min", "send"])
+        choose = "(() => { const f = document.getElementById('auto-sync-when'); f.value = '%s'; f.dispatchEvent(new Event('change')) })()"
+        self.cdp.eval(choose % "hour")
+        self.until("document.getElementById('toast').innerText.includes('Automatic sync is on')")
+        self.assertEqual(self.back.auto_sync_state()["schedule"], "hour")
+        self.cdp.eval(choose % "off")
+        self.until("document.getElementById('toast').innerText.includes('only when you select Sync now')")
+        self.assertEqual(self.back.auto_sync_state()["schedule"], "off")
+        auto_sync._state_file(self.a.resolve()).unlink()  # as after an update from a version without automatic sync
+        self.cdp.eval("window.dispatchEvent(new Event('focus'))")
+        self.see("Turn on automatic sync", "auto-sync")
+        (self.a / "plan.md").write_text("waited here")
+        self.picture("auto-sync-offer")
+        self.click("Turn on automatic sync")
+        self.see("Next:", "auto-sync")
+        self.assertIn("plan.md", auto_sync._settings(auto_sync._state_file(self.a.resolve()))["backlog"])
+        self.cdp.eval("document.getElementById('auto-sync').scrollIntoView({block: 'center'})")
+        self.picture("auto-sync-on")
 
     def test_put_a_missing_memory_back(self):
         file = next(p for p in (self.a / "_records").iterdir() if p.suffix == ".aikb-record")
@@ -195,7 +222,7 @@ class Connect(Base):
         self.see("Creates me/aikb")
         self.fill("connect-url", "https://github.com/me/kb")
         self.click("Connect")
-        self.see("Your repository")
+        self.see("Your private copy")
         git(self.base, "clone", "-q", self.base / "hub/kb.git", "b")
         for root, text in ((self.a, "mine"), (self.base / "b", "theirs")):
             (root / "plan.md").write_text(text)
@@ -248,7 +275,7 @@ class Connect(Base):
         self.click("Connect")
         self.until("document.getElementById('record-dialog').open")
         self.cdp.eval("document.getElementById('record-dialog-confirm').click()")
-        self.see("Your repository")
+        self.see("Your private copy")
         self.until("document.body.innerText.includes('is shared with acme')")
         self.assertNotEqual(git(self.base / "hub/team.git", "for-each-ref"), "")
 

@@ -18,6 +18,7 @@ from typing import Any
 
 from aikb_app import VERSION, platform_dirs, sync_frontend, memory_store, legacy_markdown
 from aikb_app.backup_window import BackupOwner
+from aikb_app.auto_sync import AutoSyncOwner
 from aikb_app.folder_change import FolderOwner
 from aikb_app.harnesses import HARNESSES, HarnessOwner
 from aikb_app.own_words import OwnWordsOwner
@@ -67,7 +68,7 @@ def _safe_filename(stem: str, ext: str) -> str:
     return f"{clean}-{ts}-{uuid.uuid4().hex[:6]}{ext}"
 
 
-class Aikb2PreviewBackend(RecordOwner, BackupOwner, FolderOwner, HarnessOwner, OwnWordsOwner, UpgradeOwner, GithubOwner, NotesOwner, FirstStepsOwner, BetterSearchOwner, SettingsOwner, WindowPreferencesOwner, ReportOwner, ExportOwner, UpdateOwner, FeedbackOwner, HandEditOwner, NoteListOwner, NoteMemoriesOwner, GuideOwner, MessagesOwner, AgentMessagesOwner, MeldOwner, HistoryOwner):
+class Aikb2PreviewBackend(RecordOwner, AutoSyncOwner, BackupOwner, FolderOwner, HarnessOwner, OwnWordsOwner, UpgradeOwner, GithubOwner, NotesOwner, FirstStepsOwner, BetterSearchOwner, SettingsOwner, WindowPreferencesOwner, ReportOwner, ExportOwner, UpdateOwner, FeedbackOwner, HandEditOwner, NoteListOwner, NoteMemoriesOwner, GuideOwner, MessagesOwner, AgentMessagesOwner, MeldOwner, HistoryOwner):
     """Single narrow backend exposed to AIKB 2.0 Preview Desktop UI and unified CLI."""
 
     def __init__(
@@ -328,7 +329,9 @@ class Aikb2PreviewBackend(RecordOwner, BackupOwner, FolderOwner, HarnessOwner, O
         return res
 
     def restore_migration_recovery(self) -> dict[str, Any]:
-        res = self.m2.restore_from_recovery(self.workspace_dir, self.state_dir / "m2")
+        res, busy = self._run_worker(lambda: self.m2.restore_from_recovery(self.workspace_dir, self.state_dir / "m2"))
+        if busy is not None:
+            return busy
         if res.get("status") == "ok":
             self.m1 = AikbM1Service(self.workspace_dir, self.staging_dir)
         return res
@@ -349,7 +352,8 @@ class Aikb2PreviewBackend(RecordOwner, BackupOwner, FolderOwner, HarnessOwner, O
         sandbox_root = self.state_dir / "restored-verify" / uuid.uuid4().hex[:8]
         dest_ws = sandbox_root / "workspace"
         dest_st = sandbox_root / "staging"
-        return self.m3.restore_portable_backup(archive_path, dest_ws, dest_st)
+        res, busy = self._run_worker(lambda: self.m3.restore_portable_backup(archive_path, dest_ws, dest_st))
+        return busy if busy is not None else res
 
     def verify_remote_url(self, provider: str, url: str) -> dict[str, Any]:
         return self.m3.verify_provider_adapter(provider, url)

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 import uuid
 
 from aikb_app import agent_messages, filelock, first_steps, inbox, legacy_markdown, meld_live, memory_store, messages, platform_dirs
@@ -170,6 +171,21 @@ def _sessions(root):
                 path.unlink(missing_ok=True)
         except OSError:
             continue
+
+
+def in_use(root, *, now=None):
+    """The assistants that seem to be working with AIKB: connected, and active in the last minutes."""
+    now = time.time() if now is None else now
+    with messages._locked(root, save=False):
+        rows = list(_sessions(root))
+    busy = set()
+    for row in rows:
+        assistant, used = row.get("assistant"), _date(str(row.get("last_used", "")))
+        if isinstance(assistant, str) and assistant not in busy and (
+                used and now - used.timestamp() < 120
+                or assistant in meld_live.APPS and meld_live.written_since(assistant, now - 60)):
+            busy.add(assistant)
+    return sorted(busy)
 
 
 class Session:
